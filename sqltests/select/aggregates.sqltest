@@ -313,8 +313,8 @@ test a-having-on-a-key-by-each-comparison {
 }
 
 # An end of an index past the rows a filter refuses, the first of its extreme's rows among
-# them; where it refuses every row of a range; and past the budget, `n / 64` rows read by id
-# (8 of these), where every row is read. The last row's `g` is NULL.
+# them; where it refuses every row of a range; and past the budget, `n / 10` rows read by id
+# (51 of these), where every row is read. The last row's `g` is NULL.
 test an-end-with-a-filter {
     CREATE TABLE k (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER);
     CREATE INDEX k_g ON k (g);

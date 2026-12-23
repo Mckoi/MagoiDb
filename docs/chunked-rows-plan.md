@@ -21,8 +21,8 @@ On the development PC, a table of 1,000,000 rows in the single shape, a prototyp
 | A full scan | 627 to 632 ms | 593 to 594 ms |
 | A full scan after 150,000 updates | 764 to 773 ms | 814 to 856 ms |
 
-**Status:** written on 22 December 2026 against `71bd643`, not built whole. Step 1 met every bar and you passed its
-gate the same day; step 2 is built ([Implementation notes](#implementation-notes)). You confirmed its eleven
+**Status:** written on 22 December 2026 against `71bd643`, and built by 23 December, but for step 6 (`repack`), which you
+left unbuilt at its gate ([Implementation notes](#implementation-notes)). You confirmed its eleven
 [assumptions](#assumptions) the same day, ten as written and 11 with a change of yours. You asked for it after an
 investigation of hash maps, which found that sorted chunks keyed this way read as few blocks as hash buckets do and keep
 the order.
@@ -414,3 +414,173 @@ models' handles. Nothing uses them yet.
 - **The guide and the rules** are brought up to these calls here and not at step 7, as `AGENTS.md` asks of a public call:
   `introduction.md`, whose claims were run on a local system, `merge-functions.md`, and `btree.md`, `engine.md` and
   `model.md`.
+
+**Step 3: the rows in chunks** (23 December 2026), sections 1, 3 and 4. A directory written before it is not read.
+
+- **`store.rs`**: as section 3 says. A write works out the chunk's new bytes first. If they fit it makes one edit, or a
+  delete and an insert, in the record; if not, each part is written whole. A removal that joins writes its rows into the
+  next chunk, and not first into its own.
+- **`load_table`** cuts through the same file's `Chunks`.
+- **The errors**: a chunk that does not read is `Malformed` at its own key, where an entry shorter than a row id was
+  `Stored` before. SQL's error of an index that names a missing row has the key of the chunk that would hold it, asked of
+  the table (`Table::chunk_of`), so the layer no longer makes a key itself. In one place no id is known, a grouping whose
+  index loses an entry between two reads of it, and there the first chunk's key stands.
+- **The limit in the tests**, a departure from section 7: not lowered by the shared setup but where `Db` and `Tables`
+  begin, as `MAX_INDEXED` is, since over thirty tests make their own. So no test of the crate runs at 4,096 unnoticed.
+  `tests/costs.rs`, the fullness tests and a third run of the faults model, added for it, ask for 4,096.
+- **Tests changed**: those that named `rows_key`, written again over every chunk. `rows_merge`'s two paths may cut
+  differently, so it compares the rows' bytes joined together. The four that section 7 expected to change did, and no
+  other test failed at 64 bytes.
+- **Tests new**: `chunks` (the store, loading and the limits) and `chunk_merge` (section 7's merges).
+- **`server/`**: built, and its tests pass. **The rules and `sql.md`** no longer speak of one rows record.
+
+**Step 4: fullness and the deliberate breaks** (23 December 2026).
+
+- **Fullness**, in `fullness`: section 5's workloads over 10,000 rows, in one transaction of the store alone:
+
+  | | Full | Held to |
+  | --- | ---: | ---: |
+  | Inserted in order | 98% | 98% |
+  | Every row updated about once | 57% | 55% |
+  | Turnover | 70% | 67% |
+  | Four of five rows deleted | 70% | 63% |
+  | Four clients in turn | 86% | 80% |
+
+- **Deliberate breaks**: twenty-nine, with the seven of section 7 that were left. Twenty-eight failed a named test. A chunk
+  joined at half, not only below it, failed nothing;
+  `chunks::a_removal_joins_a_short_chunk_with_the_next` now has that case, and fails with it. With the drop's question
+  asked of the last chunk alone, only the new `chunk_merge` test failed.
+
+**Step 5: the planner's prices, measured** (23 December 2026), on the laptop server. *Gate:* the recommended prices, and
+`MET_SHARE` a half (your decision, 23 December 2026).
+
+*Measured* with part five of `tests/costs.rs`, in rows walked:
+
+| Rows | A row by id where reading by id and one walk cost the same | A row at random | A probe | `PROBE` today |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 | | 6 to 8 | 9 | 28 |
+| 3,000 | | 7 to 10 | 11 | 40 |
+| 10,000 | | 9 to 14 | 15 | 50 |
+| 30,000 | | 7 to 20 | 12 | 70 |
+| 100,000 | 9 | 12 | 18 to 20 | 115 |
+| 300,000 | 11 | 14 | 26 to 83 | 140 |
+| 1,000,000 | 10 to 11 | 126 to 159 | 180 to 250 | 800 |
+| 3,000,000 | 11 to 12 | 185 to 228 | 250 to 375 | 1,700 |
+
+- **`BY_LENGTH`** is 64, 64, 90 and 107 at the last four sizes. Today's tree, run beside this one, crossed at 1 in 58 at
+  100,000 rows as before. 300,000 and 3,000,000 rows have no such control.
+- **One price does not fit from 1,000,000 rows.** Ids that lie far apart miss the block cache nearly each time: 1 in 64
+  cost 24 to 34 a row, 1 in 512 153 to 208, and ids in an index's order 224 to 321. Up to 300,000 rows a row costs 10 to
+  12 however far apart the ids lie.
+- **`SEARCH_BY_LENGTH`** stands: 100 to 165 at 1,000,000 rows against its 130.
+
+*Tried* with part six (one table, joins, ordered reads), 41 queries at 100,000 and 1,000,000 rows, each set in a copy of
+the tree. All have `WALK_FACTOR` and `BY_LENGTH` at 10 up to 300,000 rows, and `PROBE` at 9, 11, 12, 13, 19, 30, 200 and
+400. Milliseconds; the queries that a set moved by more than 0.2 ms and a quarter:
+
+| 1,000,000 rows | Today's prices | 11 | 90 | 25 | 25, `MET_SHARE` a half |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ORDER BY w LIMIT 1250`, `w` as the ids go | 723 | 61 | 712 | 735 | 704 |
+| `ORDER BY r LIMIT 1250`, `r` shuffled | 709 | 2,081 | 705 | 700 | 703 |
+| 1a: `p = 3 AND q = 7` | 3.8 | 148 | 3.8 | 176 | 3.8 |
+| 1c: `p IN (1, 2, 3) AND q < 100` | 665 | 374 | 627 | 368 | 363 |
+| 4d, 1,000 rows: `p = 3 AND s = '...'` | 0.60 | 0.35 | 0.34 | 0.33 | 0.33 |
+| 5c: a join, one table filtered by `IN (SELECT ...)` | 1,555 | 1,206 | 1,569 | 1,205 | 1,201 |
+| 7e: a join on a skewed column | 1,020 | 215 | 1,026 | 213 | 222 |
+
+| 100,000 rows, the same price in every set | Today's prices | `MET_SHARE` a quarter | A half |
+| --- | ---: | ---: | ---: |
+| `ORDER BY w LIMIT 125`; `r`, shuffled, the same | 49 | 5.0 to 5.4 | 5.2 to 5.5 |
+| 1b: `p IN (1, 2, 3) AND q < 10` | 3.3 | 4.5 to 4.8 | 3.3 |
+| 1c | 45 | 15 to 16 | 16 |
+| 4d, 1,000 rows | 0.61 | 0.30 to 0.31 | 0.31 |
+| 5c | 108 | 80 | 80 |
+
+- **Slower in the last set**: 4e on 1,000 rows (0.16 to 0.19 ms before, 0.28 to 0.31 now), and at 1,000,000 rows 7g (0.25
+  and 0.29).
+- **The two ordered reads** at 1,000,000 rows have the same estimate, so a price that takes one takes both: about 20 or
+  less. Telling them apart needs to know how an index's order follows the ids', which nothing keeps.
+- **`MET_SHARE`**: an `AND` adds an index only where its part costs at most a quarter of the best read of one, and that
+  read is now priced low, too low where its ids lie far apart. So 1a, whose 1,000 rows cost about 200 each, lost its second
+  index at 1,000,000 rows, and 1b at 100,000. A half gives both back, 1a narrowly: its part costs 10,130 against a limit of
+  12,565, so a second index a quarter less selective would still be left out. The quarter was never measured
+  (`docs/sql-new-reads-plan.md`, section 11), and it is not one of section 6's three prices.
+- **The plans that move** in the last set, of the 41:
+
+  | Query | Rows | Was | Is |
+  | --- | --- | --- | --- |
+  | `ORDER BY w` or `r`, `LIMIT 125` | 100,000 | `spread`'s index, sorted | The order's index, giving up onto that |
+  | 1c | Both sizes | A scan, in effect | Two indexes |
+  | 7e | 1,000,000 | A scan of `orders`, `kinds` held | `orders` looked up for each of `kinds` |
+  | 5a | 100,000 | `c` through its subquery, `e` looked up | `e` scanned, `c` held; as long |
+  | 1a | 100,000 | Two indexes | One; 1.13 times the fastest |
+  | 4c on 100, 300 and 3,000 rows, 4d on 3,000 | | Two indexes | One; as fast or faster |
+  | 4d on 1,000 rows | | `p`'s index | `s`'s |
+
+  5c has the same plan and reads by id where it walked.
+- **What 25 risks**: a read in an index's order whose estimate is wrong may read more rows by id before it gives up, up to
+  40,000 at 1,000,000 rows against 11,111. With section 6 of the heuristics plan off, so that nothing stops it sooner, the
+  shuffled `LIMIT 10` that keeps nothing until its far end took about 9.6 million rows walked, against 3.2 million at 90.
+  With it on, as built, it took 0.97 million and 0.93.
+- **Recommended**: `BY_LENGTH` 10, 25 and 30 at 300,000, 1,000,000 and 3,000,000 rows, `WALK_FACTOR` 10, `PROBE` as tried but
+  300 at 3,000,000 and 40 at 300,000 (its two indexes there gave 26 and 83), and `MET_SHARE` a half.
+- **Not run**: part six at 3,000,000 rows, so nothing tried its prices of 30 and 300, nor the 40; and parts seven and eight, whose
+  constants (`HOP_SEARCH`, `BATCH_ROWS`, `OUT_OF_ORDER` and others) were set on the old layout.
+- **Tests**, with the recommended prices in a copy of the tree: 53 of the SQL tests and `sqltest::explain` fail. Each stops
+  at a price, a plan or a count of rows read that it pins, and none at a result; but each stops at its first, so what comes
+  after it was not checked. Of the 21 oracle tests 20 pass, and the other stops at a plan. They were written again
+  once the prices were set, below.
+- **With the length pricing off**, which only a test can ask for, a read in an index's order now goes on until a tenth of
+  the table is read by id: 20 to 26 million rows walked for the shuffled far end against 4 million.
+
+*Set*, after the gate:
+
+- **The prices**: `WALK_FACTOR` 10, `BY_LENGTH` 10, 25 and 30, `PROBE` 9, 11, 12, 13, 19, 40, 200 and 300, and `MET_SHARE`
+  0.5. `SEARCH_BY_LENGTH` is not touched.
+- **The tests that failed were written again**, and each now runs to its end: none failed at a row. Where the new prices
+  took from a test the plan it is about, its data or its `LIMIT` was changed so that it still meets it: the ordered reads'
+  margin, a grouping on a guess, an index met past its share, two script tests of several indexes and of an aggregate made
+  a join.
+- **Plans that moved in them**, and stand: loops read in their keys' order are now taken where a held and keyed table was
+  (four tests of `in_order`); a grouping under `nocase` with a `LIMIT` reads its index in order (`explain/groups`); and an
+  `EXISTS` an index answers is run for each of 100 rows, and made a set for 1,000 (`widened`).
+- **Deliberate breaks**: each price moved on its own, and `WALK_FACTOR`: a named test failed for each point of `BY_LENGTH` and for
+  the first of `PROBE`. Its other seven points failed nothing, and nor did `MET_SHARE` put back to a quarter, so
+  `searches::a_search_and_a_count_by_hand` now has every point of it and of `SEARCH_BY_LENGTH`, and
+  `new_reads::several_indexes_weighed` an index whose part lies between a quarter and a half. Each of them fails now.
+
+**Step 6: `repack`** is not built. *Gate:* left out (your decision, 23 December 2026), since the scan after four of five rows
+deleted met its bar. It is in `docs/remaining_work.md`, section 5.
+
+**Step 7: the documentation** (23 December 2026): `docs/client/sql.md` (the prices, what follows from them and the
+`EXPLAIN ESTIMATE` example; its four snippets that hold a plan were run again and pass), and
+`docs/client/tables.md`, whose costs were measured again on the laptop server with the load tool's `tables` (four runs),
+`index-build` and `tables-writers` (one each); the rules `sql.md`,
+`sqltest.md` and `client-guide.md`, those of steps 2 and 3 being done with them; `AGENTS.md`; and `docs/remaining_work.md`,
+which has section 10 and what the prices leave. Found on the way: the guide still gave the rule of the set as
+`n * 100 < length`, which the heuristics plan had replaced by the price of a search.
+
+### A review after the build (23 December 2026)
+
+A review of every step found no row lost, held twice, misplaced or wrongly merged, and eight smaller things, each checked
+against the code before it was fixed:
+
+- **The faults model could not see a row held by two chunks**: it compared the scan as a map, and never called
+  `check_chunks`. It compares a list now and calls it, and two more runs have the clients and the merge cut at different
+  limits.
+- **No test of its own held the bound of `joined`**, which keeps a short chunk from being joined into the index's record
+  after it once the last chunk has gone: `chunks::a_join_stays_among_the_rows`.
+- **The key of the error of a missing row** was tested in no join and no grouping by hops. And in three places of
+  `exec/group.rs`, not the one step 3's note gives, the row is there and it is the index that lacks its entry: they give an
+  error of their own now, `exec::no_entry`, at that row's chunk. `sql/tests/damaged.rs` tests both.
+- **Five comments** still had what the old prices gave: `BATCH_ROWS`, `index/order.sqltest`, `select/group-by.sqltest`,
+  `sub_joins::weighed_by_the_estimate` and `correlated.rs`.
+- **`Record::next_record`'s rustdoc** said that a model's handle may leave out keys it reserves, which only a model of this
+  crate can do (`Record::ending_at` is `pub(crate)`). It says so now; the call is not made public.
+
+Found on the way: the rule `sql.md` still had the SQL layer make a row's key itself, and `docs/remaining_work.md` had
+`BATCH_IDS` above a walk's crossing, which the new prices moved past it.
+
+**Deliberate breaks**: the bound of `joined` taken out, the id replaced by 0 at each of the two sites in joins and the three
+in groupings, and a join of chunks that leaves the shorter in place. A named test fails for each; the last failed at the
+list of rows, and `check_chunks` fails there when given the lower of the two limits.

@@ -84,10 +84,15 @@
 //! | --- | --- | --- | --- |
 //! | 0 | The schema | 0 | 0 |
 //! | 1 | The row id sequence | 0 | 0 |
-//! | 2 | The rows record | 0 | 0 |
+//! | 2 | A chunk of the rows | 0 | the highest row id it may hold |
 //! | 3 | An index | the index id | 0 |
 //! | 4 | A large value | the column id | the row id |
 //! | 5 | The statistics ([`Tx::analyze`]) | 0 | 0 |
+//!
+//! **Rows** are kept in chunks of about a leaf each (`docs/chunked-rows-plan.md`), in row
+//! id order: a chunk holds the rows above the key of the chunk before it, up to its own,
+//! so the row `r` is in the first record at or after the key whose `low` is `r`. The last
+//! chunk's is `u64::MAX`, and a table with no rows has none.
 //!
 //! Table ids run from 1 to `u32::MAX - 1`. The model's own records are at the system
 //! keys, inside table `u32::MAX`, which is never issued: [`STAMP`], [`LOG`],
@@ -130,6 +135,9 @@ pub use merge::{
 };
 pub use schema::{Collations, Column, DEFAULT_COLLATION, Index, MAX_NAME, TableDef};
 pub use stats::Statistics;
+/// The limit of a chunk of rows outside the tests, for those that are to have it.
+#[cfg(test)]
+pub(crate) use store::CHUNK_MAX;
 /// How many large values were read on this thread since the last call: for the SQL layer's
 /// tests of the columns a read names (`docs/sql-new-reads-plan.md`, section 13).
 #[cfg(test)]
@@ -329,6 +337,16 @@ impl Table {
     fn shape(&self) -> Shape {
         self.schema.shape(self.id)
     }
+
+    /// The key of the chunk that holds `row`, or would, as `s` has the table: for an error
+    /// about a row that should be there.
+    pub(crate) fn chunk_of<S: engine::Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+    ) -> Result<RecordKey, engine::Error> {
+        self.shape().chunk_of(s, row)
+    }
 }
 
 /// Where a commit writes its stamp: the index of the entry it was built on.
@@ -355,8 +373,8 @@ pub const SCHEMA_CHANGES: RecordKey = RecordKey::from_u128(u128::MAX - 4);
 pub const INDEX_NAMES: RecordKey = RecordKey::from_u128(u128::MAX - 5);
 
 /// The longest row entry, in bytes, without the `0xFF` that ends it: the row id, the
-/// version, the null bits and the values, escaped. It is `DelimitedList`'s default
-/// entry limit, so a search of the rows record reads small entries.
+/// version, the null bits and the values, escaped. About a quarter of a chunk, so that
+/// a chunk holds at least three rows before it is cut.
 pub const MAX_ROW: usize = collections::DEFAULT_MAX_ENTRY_LEN;
 
 /// The longest TEXT or BLOB value kept in its row, in bytes. A longer one is always
@@ -397,9 +415,15 @@ pub(crate) fn sequence_key(table: u32) -> RecordKey {
     key(table, kind::SEQUENCE, 0, 0)
 }
 
-/// The key of a table's rows record.
-pub(crate) fn rows_key(table: u32) -> RecordKey {
-    key(table, kind::ROWS, 0, 0)
+/// The key of the chunk of a table's rows whose row ids end at `last`: a fence, the
+/// highest id the chunk may hold, whether or not it holds it.
+pub(crate) fn chunk_key(table: u32, last: u64) -> RecordKey {
+    key(table, kind::ROWS, 0, last)
+}
+
+/// Every key the chunks of a table's rows could have.
+pub(crate) fn rows_keys(table: u32) -> RangeInclusive<RecordKey> {
+    chunk_key(table, 0)..=chunk_key(table, u64::MAX)
 }
 
 /// The key of one of a table's indexes.

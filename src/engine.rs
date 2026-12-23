@@ -111,7 +111,8 @@ pub trait Snapshot {
 
     /// A read-only handle on the first record whose key is `key` or above, at position 0,
     /// or `None` if there is none. [`Record::next_record`] goes on from there. A model's
-    /// handle may leave out keys it reserves, as for [`keys`](Self::keys).
+    /// handle may leave out keys it reserves, as for [`keys`](Self::keys); `next_record` does
+    /// so only for the models of this crate, as it says.
     fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Self::Store>>, Error> {
         let next = self.keys(key..).next().transpose()?;
         next.map(|key| self.record(key)).transpose()

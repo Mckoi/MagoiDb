@@ -124,10 +124,24 @@ setup analysed {
 
 @setup analysed
 test each-aggregate-and-an-exists-analysed {
-    SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 59 AND id < 62;
+    SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 48;
     @rows {
+        49, 2.0, 1.5, 1, 1, 6
+        50, 2.0, 1.5, 1, 1, 6
+        51, 2.0, 1.5, 1, 1, 6
+        52, 2.0, 1.5, 1, 1, 6
+        53, 2.0, 1.5, 1, 1, 6
+        54, 2.0, 1.5, 1, 1, 6
+        55, 2.0, 1.5, 1, 1, 6
+        56, 2.0, 1.5, 1, 1, 6
+        57, 2.0, 1.5, 1, 1, 6
+        58, 2.0, 1.5, 1, 1, 6
+        59, 2.0, 1.5, 1, 1, 6
         60, 2.0, 1.5, 1, 1, 6
         61, NULL, NULL, NULL, 0, NULL
+        62, NULL, NULL, NULL, 0, NULL
+        63, NULL, NULL, NULL, 0, NULL
+        64, NULL, NULL, NULL, 0, NULL
     }
     SELECT count(*), min(id), max(id) FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.user_id = c.id AND o.at > 2);
     @rows {

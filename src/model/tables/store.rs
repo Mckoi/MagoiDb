@@ -1,8 +1,23 @@
 //! The store: how a table's rows are kept. The handle and the merge reach rows through
 //! [`Shape`] alone (get, put, remove and scan a row, over `Snapshot` and `Edit`), so a
-//! second layout changes neither. One layout is built, [`Layout::Rows`]: every row of
-//! a table in one `DelimitedList`, in row id order, each entry as `value.rs` encodes
-//! it.
+//! second layout changes neither. One layout is built, [`Layout::Rows`]: the rows in row
+//! id order, each entry as `value.rs` encodes it and ended by `0xFF`, in records of
+//! about a leaf, *chunks* (`docs/chunked-rows-plan.md`).
+//!
+//! **Chunks.** A chunk is the record at [`chunk_key`]`(table, last)`, where `last` is a
+//! fence: the highest row id the chunk may hold, which no change of its rows changes. It
+//! holds the rows above the fence of the chunk before it, up to its own, so the chunk that
+//! holds a row, or would, is the first record at or after the key of the row's id, and one
+//! walk of the tree finds it. The last chunk's fence is `u64::MAX`. No chunk is empty; if
+//! the last goes, the next row past every fence makes it again. Nothing relies on where the
+//! cuts are, but on the fences alone.
+//!
+//! A chunk is read whole, and searched in memory. One over [`CHUNK_MAX`] bytes is cut, unless
+//! it is one row: before a new row that is its last, so that rows arriving in order leave
+//! full chunks; after a new row among others, so that the run of ids it belongs to goes on
+//! in a chunk of its own; and about the middle for a row that grew. The part above keeps the
+//! key, and the part below has the highest fence it can. A removal that leaves a chunk below
+//! half the limit puts its rows in front of the next one's, where the two fit.
 //!
 //! **Large values.** A TEXT or BLOB value over [`INLINE_MAX`] bytes is always stored
 //! large, at [`large_key`]`(table, column id, row id)`, a record that holds the value's
@@ -13,21 +28,30 @@
 //! large, so a large value's record always exists. A value kept as it was, given as
 //! [`Cell::Large`], stays large and its record is not touched.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::io::Read;
+use std::ops::Range;
 
 use super::value::{
-    Cell, ROW_ID_BYTES, Type, Value, decode_body, decode_body_of, decode_entry, encode_body,
-    encode_entry, escaped_len, row_id_bytes,
+    Cell, ROW_ID_BYTES, Type, Value, decode_body, decode_body_of, decode_entry, decode_row_id,
+    encode_body, encode_entry, escaped_len, row_id_bytes,
 };
-use super::{Error, INLINE_MAX, MAX_INDEXED, MAX_ROW, large_key, rows_key, stored};
-use crate::collections::{self, DelimitedList, EntrySearch};
+use super::{Error, INLINE_MAX, MAX_INDEXED, MAX_ROW, chunk_key, large_key, rows_keys};
 use crate::engine::{self, BlockStore, Edit, Record, RecordKey, Snapshot};
+
+/// The most bytes of a chunk that holds more than one row: the default leaf.
+pub(crate) const CHUNK_MAX: usize = 4096;
+
+/// The limit a [`Db`](super::Db) and a [`Tables`](super::Tables) begin with: [`CHUNK_MAX`],
+/// and 64 in this crate's own tests, so that a table of a few rows has several chunks and
+/// every test of tables crosses their cuts and joins.
+pub(crate) const DEFAULT_CHUNK_MAX: usize = if cfg!(test) { 64 } else { CHUNK_MAX };
 
 /// How a table's rows are stored: a property of the table, named in its schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
-    /// Every row in one record, in row id order.
+    /// The rows in row id order, in chunks of about a leaf.
     Rows,
 }
 
@@ -65,6 +89,8 @@ pub(crate) struct Shape {
     fills: Vec<Option<Value>>,
     /// The longest large value [`load`](Self::load) reads.
     most: u64,
+    /// The most bytes of a chunk with more than one row.
+    chunk_max: usize,
 }
 
 impl Shape {
@@ -77,7 +103,14 @@ impl Shape {
             types: columns.iter().map(|&(_, ty)| ty).collect(),
             fills: Vec::new(),
             most: u64::MAX,
+            chunk_max: DEFAULT_CHUNK_MAX,
         }
+    }
+
+    /// The same shape, whose writes cut a chunk of more than `chunk_max` bytes. Only a write
+    /// looks at it.
+    pub(crate) fn cutting_at(self, chunk_max: usize) -> Self {
+        Self { chunk_max, ..self }
     }
 
     /// The same shape, which loads no value longer than `most` ([`Error::ValueTooLong`]).
@@ -103,8 +136,8 @@ impl Shape {
     ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
             Layout::Rows => match self.find(s, row)? {
-                EntrySearch::Found { entry, .. } => Ok(Some(self.decode(row, &entry)?)),
-                EntrySearch::Missing { .. } => Ok(None),
+                Some((chunk, at)) => Ok(Some(self.decode(&chunk, at, row)?)),
+                None => Ok(None),
             },
         }
     }
@@ -120,11 +153,11 @@ impl Shape {
     ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
             Layout::Rows => match self.find(s, row)? {
-                EntrySearch::Found { entry, .. } => match self.decode_of(&entry, chosen)? {
+                Some((chunk, at)) => match self.decode_any(&chunk, at, Some(chosen))? {
                     (id, stored) if id == row => Ok(Some(stored)),
-                    _ => Err(Error::malformed(rows_key(self.table), BAD_ENTRY)),
+                    _ => Err(Error::malformed(chunk.key, BAD_ENTRY)),
                 },
-                EntrySearch::Missing { .. } => Ok(None),
+                None => Ok(None),
             },
         }
     }
@@ -381,7 +414,7 @@ impl Shape {
             Layout::Rows => {
                 let body = encode_body(1, &stored.cells, &self.types, &self.ids)?;
                 let mut entry = encode_entry(row, &body);
-                entry.push(0xFF);
+                entry.push(END);
                 let large = (0..cells.len())
                     .filter(|&i| stored.cells[i].is_large())
                     .collect();
@@ -433,17 +466,35 @@ impl Shape {
         match self.layout {
             Layout::Rows => {
                 let body = encode_body(stored.version, &stored.cells, &self.types, &self.ids)?;
-                let entry = encode_entry(row, &body);
-                let rows = self.rows();
-                match self.find(&*e, row)? {
-                    EntrySearch::Found { offset, .. } => {
-                        rows.replace_at(e, offset, &entry).map_err(stored_error)?;
+                let mut entry = encode_entry(row, &body);
+                if entry.len() > MAX_ROW {
+                    return Err(Error::RowTooLong {
+                        len: entry.len(),
+                        limit: MAX_ROW,
                     }
-                    EntrySearch::Missing { offset } => {
-                        rows.insert_at(e, offset, &entry).map_err(stored_error)?;
-                    }
+                    .into());
                 }
-                Ok(())
+                entry.push(END);
+                // Past every fence, the last chunk is made.
+                let mut chunk = self.chunk(&*e, row)?.unwrap_or_else(|| Chunk {
+                    key: chunk_key(self.table, u64::MAX),
+                    bytes: Vec::new(),
+                });
+                let old = chunk.place(row)?;
+                let new = old.start..old.start + entry.len();
+                chunk.bytes.splice(old.clone(), entry.iter().copied());
+                let cuts = self.cuts(&chunk, &old, &new);
+                if !cuts.is_empty() {
+                    return self.cut(e, &chunk, &cuts);
+                }
+                let at = old.start as u64;
+                if old.len() == entry.len() {
+                    return e.overwrite(chunk.key, at, &entry);
+                }
+                if !old.is_empty() {
+                    e.delete(chunk.key, at, old.len() as u64)?;
+                }
+                e.insert(chunk.key, at, &entry)
             }
         }
     }
@@ -456,14 +507,21 @@ impl Shape {
         row: u64,
     ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
-            Layout::Rows => match self.find(&*e, row)? {
-                EntrySearch::Found { offset, entry } => {
-                    let stored = self.decode(row, &entry)?;
-                    self.rows().remove_at(e, offset).map_err(stored_error)?;
-                    Ok(Some(stored))
+            Layout::Rows => {
+                let Some((mut chunk, at)) = self.find(&*e, row)? else {
+                    return Ok(None);
+                };
+                let stored = self.decode(&chunk, at.clone(), row)?;
+                chunk.bytes.drain(at.clone());
+                match self.joined(&*e, &chunk)? {
+                    Some(next) => {
+                        e.insert(next, 0, &chunk.bytes)?;
+                        e.put(chunk.key, &[])?;
+                    }
+                    None => e.delete(chunk.key, at.start as u64, at.len() as u64)?,
                 }
-                EntrySearch::Missing { .. } => Ok(None),
-            },
+                Ok(Some(stored))
+            }
         }
     }
 
@@ -486,86 +544,336 @@ impl Shape {
     ) -> Result<Rows<'s, S::Store>, engine::Error> {
         match self.layout {
             Layout::Rows => {
-                let offset = self.find(s, from)?.offset();
-                Ok(Rows {
-                    entries: self.rows().iter_from(s, offset).map_err(stored)?,
+                let mut rows = Rows {
+                    record: self.record_of(s, from)?,
+                    chunk: Chunk {
+                        key: chunk_key(self.table, from),
+                        bytes: Vec::new(),
+                    },
+                    at: 0,
                     shape: self.clone(),
                     chosen,
                     failed: false,
-                })
+                };
+                rows.read_chunk()?;
+                rows.at = rows.chunk.place(from)?.start;
+                Ok(rows)
             }
         }
     }
 
-    /// The rows record.
-    fn rows(&self) -> DelimitedList {
-        DelimitedList::at(rows_key(self.table)).max_entry_len(MAX_ROW)
+    /// The record of the chunk that holds `row`, or would, which goes on to the table's
+    /// chunks alone: `None` past every fence.
+    fn record_of<'s, S: Snapshot>(
+        &self,
+        s: &'s S,
+        row: u64,
+    ) -> Result<Option<Record<'s, S::Store>>, engine::Error> {
+        let last = *rows_keys(self.table).end();
+        let found = s.record_from(chunk_key(self.table, row))?;
+        Ok(found
+            .filter(|record| record.key() <= last)
+            .map(|record| record.ending_at(last)))
     }
 
-    /// A search of the rows record for `row`.
-    fn find<S: Snapshot>(&self, s: &S, row: u64) -> Result<EntrySearch, engine::Error> {
-        let key = rows_key(self.table);
-        let target = row_id_bytes(row);
-        self.rows()
-            .search_by(s, |entry| {
-                let id = entry
-                    .get(..ROW_ID_BYTES)
-                    .ok_or(collections::Error::Malformed {
-                        key,
-                        why: SHORT_ENTRY,
-                    })?;
-                Ok(id.cmp(&target[..]))
-            })
-            .map_err(stored)
+    /// The chunk that holds `row`, or would, read whole.
+    fn chunk<S: Snapshot>(&self, s: &S, row: u64) -> Result<Option<Chunk>, engine::Error> {
+        let Some(mut record) = self.record_of(s, row)? else {
+            return Ok(None);
+        };
+        let mut chunk = Chunk {
+            key: record.key(),
+            bytes: Vec::new(),
+        };
+        chunk.read(&mut record)?;
+        Ok(Some(chunk))
     }
 
-    /// A row entry of `row`, decoded.
-    fn decode(&self, row: u64, entry: &[u8]) -> Result<Stored, engine::Error> {
-        match self.decode_any(entry)? {
-            (id, stored) if id == row => Ok(stored),
-            _ => Err(Error::malformed(rows_key(self.table), BAD_ENTRY)),
+    /// The key of the chunk that holds `row`, or would: the last chunk's past every fence,
+    /// where a write would make it.
+    pub(crate) fn chunk_of<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+    ) -> Result<RecordKey, engine::Error> {
+        let found = self.record_of(s, row)?;
+        Ok(found.map_or(chunk_key(self.table, u64::MAX), |record| record.key()))
+    }
+
+    /// The chunk that holds `row`, and where, or `None` if the table has no such row.
+    fn find<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+    ) -> Result<Option<(Chunk, Range<usize>)>, engine::Error> {
+        let Some(chunk) = self.chunk(s, row)? else {
+            return Ok(None);
+        };
+        let at = chunk.place(row)?;
+        Ok((!at.is_empty()).then_some((chunk, at)))
+    }
+
+    /// Where to cut `chunk`, in which a write has just put `new` in place of `old` (empty for
+    /// a new row), from the first cut to the last: none if it is no longer than a chunk may
+    /// be, or is one row.
+    fn cuts(&self, chunk: &Chunk, old: &Range<usize>, new: &Range<usize>) -> Vec<usize> {
+        let whole = 0..chunk.bytes.len();
+        let mut cuts = Vec::new();
+        if whole.len() <= self.chunk_max {
+            return cuts;
+        }
+        let first = if !old.is_empty() {
+            chunk.middle(&whole)
+        } else if new.end == whole.end {
+            Some(new.start).filter(|&at| at > 0)
+        } else {
+            Some(new.end)
+        };
+        if let Some(at) = first {
+            self.halve(chunk, 0..at, &mut cuts);
+            cuts.push(at);
+            self.halve(chunk, at..whole.end, &mut cuts);
+        }
+        cuts
+    }
+
+    /// Adds the cuts of `part` of `chunk` to `cuts`, each about the middle, until every part
+    /// is no longer than a chunk may be, or is one row.
+    fn halve(&self, chunk: &Chunk, part: Range<usize>, cuts: &mut Vec<usize>) {
+        if part.len() <= self.chunk_max {
+            return;
+        }
+        if let Some(at) = chunk.middle(&part) {
+            self.halve(chunk, part.start..at, cuts);
+            cuts.push(at);
+            self.halve(chunk, at..part.end, cuts);
         }
     }
 
-    /// A row entry, decoded, with its row id, its cells those of the slots `chosen`.
-    fn decode_of(&self, entry: &[u8], chosen: &[usize]) -> Result<(u64, Stored), engine::Error> {
-        let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
-        let (row, body) = decode_entry(entry).ok_or_else(bad)?;
-        let (version, cells) =
-            decode_body_of(&body, &self.types, &self.fills, chosen).ok_or_else(bad)?;
-        Ok((row, Stored { version, cells }))
+    /// Writes `chunk` as the parts between `cuts`. The last keeps its key, and each before it
+    /// has the highest fence it can, the id before the next part's first, so that the ids
+    /// still to come of a run fall there.
+    fn cut(&self, e: &mut impl Edit, chunk: &Chunk, cuts: &[usize]) -> Result<(), engine::Error> {
+        let mut from = 0;
+        for &at in cuts {
+            let fence = decode_row_id(&chunk.bytes[at..])
+                .and_then(|next| next.checked_sub(1))
+                .ok_or_else(|| Error::malformed(chunk.key, BAD_ENTRY))?;
+            e.put(chunk_key(self.table, fence), &chunk.bytes[from..at])?;
+            from = at;
+        }
+        e.put(chunk.key, &chunk.bytes[from..])
     }
 
-    /// A row entry, decoded, with its row id.
-    fn decode_any(&self, entry: &[u8]) -> Result<(u64, Stored), engine::Error> {
-        let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
-        let (row, body) = decode_entry(entry).ok_or_else(bad)?;
-        let (version, cells) = decode_body(&body, &self.types, &self.fills).ok_or_else(bad)?;
+    /// The key of the chunk after `chunk`, if `chunk`, which a removal has just made shorter,
+    /// is below half of what one may be, and the two fit in one.
+    fn joined<S: Snapshot>(
+        &self,
+        s: &S,
+        chunk: &Chunk,
+    ) -> Result<Option<RecordKey>, engine::Error> {
+        let len = chunk.bytes.len();
+        let last = *rows_keys(self.table).end();
+        if len == 0 || 2 * len >= self.chunk_max || chunk.key == last {
+            return Ok(None);
+        }
+        let after = RecordKey::from_u128(chunk.key.as_u128() + 1);
+        let next = s.record_from(after)?.filter(|next| next.key() <= last);
+        Ok(next
+            .filter(|next| len as u64 + next.len() <= self.chunk_max as u64)
+            .map(|next| next.key()))
+    }
+
+    /// The chunks of a table's first rows, for a load.
+    pub(crate) fn new_chunks(&self) -> Chunks {
+        Chunks {
+            chunk_max: self.chunk_max,
+            bytes: Vec::new(),
+            from: 0,
+            ends: Vec::new(),
+        }
+    }
+
+    /// The entry of `row` at `at` in `chunk`, its `0xFF` included, decoded.
+    fn decode(&self, chunk: &Chunk, at: Range<usize>, row: u64) -> Result<Stored, engine::Error> {
+        match self.decode_any(chunk, at, None)? {
+            (id, stored) if id == row => Ok(stored),
+            _ => Err(Error::malformed(chunk.key, BAD_ENTRY)),
+        }
+    }
+
+    /// The entry at `at` in `chunk`, its `0xFF` included, decoded, with its row id, its cells
+    /// those of the slots `chosen`, where given.
+    fn decode_any(
+        &self,
+        chunk: &Chunk,
+        at: Range<usize>,
+        chosen: Option<&[usize]>,
+    ) -> Result<(u64, Stored), engine::Error> {
+        let bad = || Error::malformed(chunk.key, BAD_ENTRY);
+        let (row, body) = decode_entry(&chunk.bytes[at.start..at.end - 1]).ok_or_else(bad)?;
+        let (version, cells) = match chosen {
+            None => decode_body(&body, &self.types, &self.fills),
+            Some(chosen) => decode_body_of(&body, &self.types, &self.fills, chosen),
+        }
+        .ok_or_else(bad)?;
         Ok((row, Stored { version, cells }))
     }
 }
 
+/// A chunk of rows, read whole: its key and its entries, each ended by its `0xFF`.
+struct Chunk {
+    key: RecordKey,
+    bytes: Vec<u8>,
+}
+
+impl Chunk {
+    /// Makes this the chunk `record` is on, which must end with an entry's end.
+    fn read<B: BlockStore>(&mut self, record: &mut Record<'_, B>) -> Result<(), engine::Error> {
+        self.key = record.key();
+        self.bytes.clear();
+        // Room for a row more, which a write may put in.
+        self.bytes.reserve(record.len() as usize + 128);
+        record.read_to_end(&mut self.bytes)?;
+        if self.bytes.last() != Some(&END) {
+            return Err(Error::malformed(self.key, NO_END));
+        }
+        Ok(())
+    }
+
+    /// Where `row`'s entry is, its `0xFF` included, by halving; or, empty, where it would go.
+    fn place(&self, row: u64) -> Result<Range<usize>, engine::Error> {
+        let target = row_id_bytes(row);
+        let (mut low, mut high) = (0, self.bytes.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let start = self.start_of(low, middle);
+            let end = self.end_of(middle);
+            let id = self.bytes[start..end - 1]
+                .get(..ROW_ID_BYTES)
+                .ok_or_else(|| Error::malformed(self.key, SHORT_ENTRY))?;
+            match id.cmp(&target[..]) {
+                Ordering::Less => low = end,
+                Ordering::Greater => high = start,
+                Ordering::Equal => return Ok(start..end),
+            }
+        }
+        Ok(low..low)
+    }
+
+    /// The first byte of the entry that `at` is in, not looking below `from`, where one
+    /// begins.
+    fn start_of(&self, from: usize, at: usize) -> usize {
+        let before = self.bytes[from..at].iter().rposition(|&b| b == END);
+        before.map_or(from, |before| from + before + 1)
+    }
+
+    /// The end of the entry that `at` is in, past its `0xFF`.
+    fn end_of(&self, at: usize) -> usize {
+        let end = self.bytes[at..].iter().position(|&b| b == END);
+        at + end.expect("a chunk ends with an entry's end") + 1
+    }
+
+    /// Where to cut `part`, whole entries, about its middle: at the first entry's end past it,
+    /// or before the last entry where that is the part's end. `None` if it is one entry.
+    fn middle(&self, part: &Range<usize>) -> Option<usize> {
+        let end = self.end_of(part.start + part.len() / 2);
+        let cut = if end < part.end {
+            end
+        } else {
+            self.start_of(part.start, part.end - 1)
+        };
+        (cut > part.start).then_some(cut)
+    }
+}
+
+/// The chunks of a table being loaded: its entries, given in row id order, cut before the
+/// first that does not fit, as inserting the rows one by one in order would cut them.
+pub(crate) struct Chunks {
+    chunk_max: usize,
+    bytes: Vec<u8>,
+    /// Where the chunk being filled begins.
+    from: usize,
+    /// The fence and the end of each chunk before it.
+    ends: Vec<(u64, usize)>,
+}
+
+impl Chunks {
+    /// Adds the entry of `row`, its `0xFF` included, whose id is above every one before.
+    pub(crate) fn push(&mut self, row: u64, entry: &[u8]) {
+        let len = self.bytes.len() - self.from;
+        if len > 0 && len + entry.len() > self.chunk_max {
+            self.ends.push((row - 1, self.bytes.len()));
+            self.from = self.bytes.len();
+        }
+        self.bytes.extend_from_slice(entry);
+    }
+
+    /// Writes the chunks as the rows of `table`, which has none.
+    pub(crate) fn write(&self, e: &mut impl Edit, table: u32) -> Result<(), engine::Error> {
+        let mut from = 0;
+        for &(fence, end) in &self.ends {
+            e.put(chunk_key(table, fence), &self.bytes[from..end])?;
+            from = end;
+        }
+        if from < self.bytes.len() {
+            e.put(chunk_key(table, u64::MAX), &self.bytes[from..])?;
+        }
+        Ok(())
+    }
+}
+
+/// The byte that ends an entry, which the escape keeps out of it.
+const END: u8 = 0xFF;
+
 pub(crate) const NO_LARGE: &str = "a large value's record is missing";
+const NO_END: &str = "a chunk of rows that does not end with a row's end";
 const SHORT_ENTRY: &str = "a row entry shorter than a row id";
 const BAD_ENTRY: &str = "a row entry that does not decode";
 
-/// A collection's error from an edit: [`Error::RowTooLong`] for an entry over the limit
-/// (which [`Shape::put`] has already refused), any other as [`stored`] maps it.
-fn stored_error(err: collections::Error) -> engine::Error {
-    match err {
-        collections::Error::EntryTooLong { len, limit } => Error::RowTooLong { len, limit }.into(),
-        err => stored(err),
-    }
-}
-
 /// The rows of a table, in row id order, each with its id. Each item is a `Result`;
-/// after an error it ends.
+/// after an error it ends. It reads one chunk at a time, going on along its record's path
+/// in the tree, so a scan reads each branch and leaf once.
 pub(crate) struct Rows<'a, B: BlockStore> {
-    entries: collections::Entries<'a, B>,
+    /// The record of the chunk read last, `None` once there is no other.
+    record: Option<Record<'a, B>>,
+    /// That chunk, and where its next entry begins.
+    chunk: Chunk,
+    at: usize,
     shape: Shape,
     /// The slots chosen, where a row's cells are theirs alone.
     chosen: Option<Vec<usize>>,
     failed: bool,
+}
+
+impl<B: BlockStore> Rows<'_, B> {
+    /// Reads the chunk the record is on: no bytes if there is none.
+    fn read_chunk(&mut self) -> Result<(), engine::Error> {
+        self.at = 0;
+        match &mut self.record {
+            Some(record) => self.chunk.read(record),
+            None => {
+                self.chunk.bytes.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<(u64, Stored)>, engine::Error> {
+        while self.at == self.chunk.bytes.len() {
+            let Some(record) = &mut self.record else {
+                return Ok(None);
+            };
+            if !record.next_record()? {
+                self.record = None;
+            }
+            self.read_chunk()?;
+        }
+        let at = self.at..self.chunk.end_of(self.at);
+        self.at = at.end;
+        let chosen = self.chosen.as_deref();
+        self.shape.decode_any(&self.chunk, at, chosen).map(Some)
+    }
 }
 
 impl<B: BlockStore> Iterator for Rows<'_, B> {
@@ -575,13 +883,9 @@ impl<B: BlockStore> Iterator for Rows<'_, B> {
         if self.failed {
             return None;
         }
-        let item = match (self.entries.next()?, &self.chosen) {
-            (Ok((_, entry)), None) => self.shape.decode_any(&entry),
-            (Ok((_, entry)), Some(chosen)) => self.shape.decode_of(&entry, chosen),
-            (Err(err), _) => Err(stored(err)),
-        };
+        let item = self.step();
         self.failed = item.is_err();
-        Some(item)
+        item.transpose()
     }
 }
 

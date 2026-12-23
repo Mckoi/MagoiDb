@@ -386,7 +386,7 @@ impl<'a> Stream<'a> {
                 };
                 loop {
                     let Some(item) = rows.next() else {
-                        return Err(no_row(table));
+                        return Err(no_row(tx, table, wanted));
                     };
                     let (id, values) = item?;
                     note::walked();
@@ -394,7 +394,7 @@ impl<'a> Stream<'a> {
                         continue;
                     }
                     if id > wanted {
-                        return Err(no_row(table));
+                        return Err(no_row(tx, table, wanted));
                     }
                     return Ok(Some(values));
                 }

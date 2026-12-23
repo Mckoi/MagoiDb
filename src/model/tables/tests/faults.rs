@@ -24,16 +24,18 @@
 //! none was accepted after its base, whatever row commits, builds and columns added
 //! merged beside it.
 //!
-//! The merge runs with the cache of probed rows in one seed and without it in the other.
+//! The merge runs with the cache of probed rows in some seeds and without it in others, and
+//! the clients and the merge cut their chunks at the same limit or at two.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::support::{Sim, reference_cmp};
+use super::support::{Sim, check_chunks, reference_cmp};
 use crate::engine::{self, CommitRejection, Head};
 use crate::model::named;
 use crate::model::tables::merge::Tables;
+use crate::model::tables::store::{CHUNK_MAX, DEFAULT_CHUNK_MAX};
 use crate::model::tables::{
     self, Collations, Column, Db, Error, Index, Rejection, Statistics, Table, TableDef, Tx, Type,
     Value,
@@ -357,14 +359,15 @@ fn by(positions: &[usize], a: &Row, b: &Row) -> Ordering {
     Ordering::Equal
 }
 
-/// Checks the head against the model: every row, its version, and every index in
-/// order.
+/// Checks the head against the model: every row, once and in order, in chunks of at most
+/// `chunk_max` bytes, its version, and every index in order.
 fn check(
     db: &Db<Sim>,
     head: Head,
     model: &Model,
     schemas: &[Schema],
     stats: &[Option<Statistics>],
+    chunk_max: usize,
     context: &str,
 ) {
     let view = db.view_at(head.index).unwrap();
@@ -398,11 +401,15 @@ fn check(
                 "{context}: {extra}"
             );
         }
-        let got: BTreeMap<u64, Vec<Value>> =
-            view.rows(&t, 0).unwrap().map(Result::unwrap).collect();
-        let want: BTreeMap<u64, Vec<Value>> =
+        // As lists, so that a row held by two chunks is seen.
+        let got: Vec<(u64, Vec<Value>)> = view.rows(&t, 0).unwrap().map(Result::unwrap).collect();
+        let want: Vec<(u64, Vec<Value>)> =
             rows.iter().map(|(&id, r)| (id, r.values.clone())).collect();
         assert_eq!(got, want, "{context}: table {}", t.name());
+        let held: Vec<u64> = (check_chunks(&view, t.id(), chunk_max).into_iter())
+            .flat_map(|(_, ids)| ids)
+            .collect();
+        assert!(held.iter().eq(rows.keys()), "{context}: {held:?}");
         for (&id, r) in rows {
             let v = t.shape().get(&view, id).unwrap().unwrap().version;
             assert_eq!(v, r.version, "{context}: row {id} of {}", t.name());
@@ -577,17 +584,21 @@ fn model_table(id: u32) -> usize {
     id as usize - 1
 }
 
-fn run(seed: u64, probe_cache: bool) -> Counts {
+/// `handle_max` is where the clients' writes cut a chunk, and `merge_max` where the merge's do.
+fn run(seed: u64, probe_cache: bool, handle_max: usize, merge_max: usize) -> Counts {
     let mut registry = Registry::new();
     crate::model::register::<named::Named>(&mut registry);
     Tables::new(Collations::new())
         .with_probe_cache(probe_cache)
+        .with_chunk_max(merge_max)
         .register(&mut registry);
     let c = client_cluster_with(&format!("tables_faults_{seed}"), |c| c.registry = registry);
     let mut settings = client_settings();
     settings.partition_client.commit_timeout = Duration::from_secs(2);
     let engine = c.engine(settings);
     let db = Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
+    let db = db.with_chunk_max(handle_max);
+    let longest = handle_max.max(merge_max);
     let cols = columns();
     let mut tx = db.begin().unwrap();
     let mut rng = Rng::new(seed);
@@ -742,7 +753,7 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
             };
             if wrote || analysed {
                 let head = db.view().unwrap().head();
-                check(&db, head, &model, &schemas, &stats, &context);
+                check(&db, head, &model, &schemas, &stats, longest, &context);
             }
         }
     }
@@ -755,9 +766,17 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
 #[test]
 fn clients_on_tables_with_faults_against_a_model() {
     let mut totals = Counts::default();
-    for (seed, cache) in [(1, false), (2, true)] {
-        let counts = run(seed, cache);
-        eprintln!("seed {seed}, probe cache {cache}: {counts:?}");
+    // Two runs with chunks of a row or two, one with them as outside the tests, and two where
+    // the clients and the merge cut at different limits.
+    for (seed, cache, handle, merge) in [
+        (1, false, DEFAULT_CHUNK_MAX, DEFAULT_CHUNK_MAX),
+        (2, true, DEFAULT_CHUNK_MAX, DEFAULT_CHUNK_MAX),
+        (3, false, CHUNK_MAX, CHUNK_MAX),
+        (4, true, CHUNK_MAX, DEFAULT_CHUNK_MAX),
+        (5, false, DEFAULT_CHUNK_MAX, CHUNK_MAX),
+    ] {
+        let counts = run(seed, cache, handle, merge);
+        eprintln!("seed {seed}, probe cache {cache}, chunks of {handle} and {merge}: {counts:?}");
         totals.accepted += counts.accepted;
         totals.merged += counts.merged;
         totals.serialization += counts.serialization;

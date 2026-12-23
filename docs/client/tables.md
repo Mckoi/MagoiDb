@@ -530,50 +530,52 @@ fn with_retries<T>(
 
 - **Commits in doubt:** Always resume an `InDoubt` commit via `partition().resume(pending)`; never re-run it ([`transactions.md`](transactions.md)).
 - **Leases in doubt:** If a row-ID lease ends in doubt, the handle automatically issues a new lease (wasting at most one block of IDs). If the final lease attempt still ends in doubt, the insert fails with `tables::Error::LeaseInDoubt`; nothing from the caller's transaction was sent, so the transaction can be retried safely.
-- **Merge throughput and timeout:** Merges run serially on the partition's single worker thread, one commit at a time. On the benchmark laptop with fsync enabled, a single writer committed ~87 changes/second, and 4 to 8 concurrent writers on a single 100,000-row table (with nearly every commit merging) achieved 56 to 63 commits/second combined. A commit too large to merge within the worker's 30-second time limit ends in doubt rather than being committed.
+- **Merge throughput and timeout:** Merges run serially on the partition's single worker thread, one commit at a time. On the benchmark laptop with fsync enabled, a single writer committed 74 to 105 changes/second, and 4 to 8 concurrent writers on a single 100,000-row table (with nearly every commit merging) achieved 72 to 78 commits/second combined. A commit too large to merge within the worker's 30-second time limit ends in doubt rather than being committed.
 
 ---
 
 ## 9. Performance and costs
 
-All measurements below were taken on an older laptop ("the second machine") with default settings (16 MiB block client cache, 64 MiB tree memory budget) and fsync enabled. Values are medians; ranges show the spread across four runs whenever they differed by more than 10%.
+All measurements below were taken on an older laptop ("the second machine") with default settings (16 MiB block client cache, 64 MiB tree memory budget) and fsync enabled. Values are medians; ranges show the spread across four runs whenever they differed by more than 10%. The core operations, index builds, writers and row-scan equivalents were measured on 23 December 2026, after a table's rows were split into chunks (index builds and writers in one run each); the `analyze` and in-memory figures are older.
 
 ### Core operations
 
 | Operation | 10,000 rows | 100,000 rows | 1,000,000 rows |
 | --- | --- | --- | --- |
-| Row lookup by ID | 16–43 µs | 30 µs | 0.60–0.67 ms |
-| Insert (no index) | 46–65 µs | 24–99 µs | 135 µs |
-| Index read (`INTEGER`, prefixed) | 12–54 µs | 21–87 µs | 170 µs |
-| Index read (`TEXT`, prefixed) | 33–141 µs | 215 µs | 1.2–5.3 ms |
-| Index read (`TEXT`, unprefixed) | 290 µs | 470 µs | 46–51 ms |
-| Insert into `INTEGER` index (prefixed) | 61–83 µs | 85–130 µs | 290–325 µs |
-| Insert into `TEXT` index (unprefixed) | 240 µs | 425 µs | 15–51 ms |
-| Commit of one insert | 6–7 ms | 7–8 ms | 17 ms |
+| Row lookup by ID | 4–7 µs | 6–8 µs | 0.15–0.18 ms |
+| Insert (no index) | 5–17 µs | 14–18 µs | 5–19 µs |
+| Index read (`INTEGER`, prefixed) | 13–58 µs | 37–100 µs | 0.18–0.89 ms |
+| Index read (`TEXT`, prefixed) | 19–82 µs | 34–151 µs | 0.7–2.2 ms |
+| Index read (`TEXT`, unprefixed) | 51–182 µs | 0.20 ms | 3–12 ms |
+| Insert into `INTEGER` index (prefixed) | 8–35 µs | 13–59 µs | 0.14–0.40 ms |
+| Insert into `TEXT` index (unprefixed) | 45–118 µs | 71–141 µs | 10–13 ms |
+| Commit of one insert (no index) | 6–7 ms | 6–8 ms | 6–8 ms |
+| Commit of one insert (`INTEGER` index, prefixed) | 6–8 ms | 8–9 ms | 9–18 ms |
+| Commit of one insert (`TEXT` index, unprefixed) | 4–8 ms | 8–10 ms | 14–24 ms |
 
-The fastest operations varied by up to 4.5× from run to run on this machine, and earlier runs measured some lower (for example, an unindexed insert into 10,000 rows at 15 µs). Treat these figures as order-of-magnitude guides.
+The fastest operations varied by up to 5× from run to run on this machine. Treat these figures as order-of-magnitude guides.
 
 Batch calls perform the same per-row searches and edits as single-row calls, plus an in-memory sort per unique index to check for intra-batch duplicates; they were not benchmarked separately.
 
 ### Probed-row cache
 
-At 1,000,000 rows, a table's records exceed the 16 MiB block client cache, so every row read during an index search requires a round-trip to a block server—making unprefixed index operations take tens of milliseconds.
+At 1,000,000 rows, a table's records exceed the 16 MiB block client cache, so every row read during an index search requires a round-trip to a block server—making unprefixed index operations take around ten milliseconds.
 
-Enabling `with_probe_cache(true)` caches rows read by index searches within a transaction or view to avoid repeated reads. At 10,000 and 100,000 rows, reads and inserts on indexes that read rows were 1.5–2× faster with the cache enabled (and reverted to baseline when disabled). However, an index that reads no rows—where the cache has no effect—once showed a similar run-to-run swing, so treat this speedup as likely rather than proven. At 1,000,000 rows, run-to-run variance was too high to draw a conclusion, and the cache cannot help transactions that perform only a single insert.
+Enabling `with_probe_cache(true)` caches rows read by index searches within a transaction or view to avoid repeated reads. At 10,000 and 100,000 rows, reads and inserts on indexes that read rows at every search step were mostly 1.2–5× faster with the cache enabled. However, an index that reads no rows—where the cache has no effect—once showed a similar run-to-run swing, so treat this speedup as likely rather than proven. At 1,000,000 rows, run-to-run variance was too high to draw a conclusion, and the cache cannot help transactions that perform only a single insert.
 
 ### Schema changes and index builds
 
-`add_column`, `drop_column`, and `drop_index` modify only schema metadata and do not touch rows, regardless of table size.
+`add_column`, `drop_column`, and `drop_index` modify only schema metadata and do not touch rows, regardless of table size. `drop_table` removes the table's rows chunk by chunk: 82 ms at 1,000,000 rows and 275 ms at 3,000,000, before the commit.
 
 Building an index on a prefixed `INTEGER` column vs. an unprefixed `TEXT` column on the same machine:
 
 | Rows | `create_index` call | Commit (solo) | Commit beside a concurrent writer |
 | --- | --- | --- | --- |
-| 10,000 | 26 / 17 ms | 18 / 13 ms | 176 ms (500 changed rows) / 70 ms (30 rows) |
-| 100,000 | 155 / 398 ms | 49 / 26 ms | 772 ms / 261 ms |
-| 1,000,000 | 1.9 / 2.9 s | 430 / 182 ms | 2.5 s / 1.0 s |
+| 10,000 | 15 / 21 ms | 11 / 8 ms | 59 ms (500 changed rows) / 43 ms (30 rows) |
+| 100,000 | 151 / 348 ms | 45 / 26 ms | 524 ms / 186 ms |
+| 1,000,000 | 1.8 / 2.5 s | 540 / 159 ms | 1.8 s / 1.0 s |
 
-When committing beside a concurrent writer, catch-up runs on the partition's single worker thread, blocking other commits while it executes. At 1,000,000 rows, catch-up costs roughly 4 ms per changed row for a prefixed index and 28 ms per changed row for an unprefixed index. The catch-up limits in section 6 keep this pause to a few seconds.
+When committing beside a concurrent writer, catch-up runs on the partition's single worker thread, blocking other commits while it executes. At 1,000,000 rows, catch-up costs roughly 2.6 ms per changed row for a prefixed index and 27 ms per changed row for an unprefixed index. The catch-up limits in section 6 keep this pause to a few seconds.
 
 ### Statistics (`analyze`)
 
@@ -583,12 +585,12 @@ In-memory usage during `analyze` is roughly 190 bytes per row for five `INTEGER`
 
 ### Operation costs relative to a full table scan
 
-Measured on the same machine on cold transactions (`docs/sql-heuristics-plan.md`, part 5), expressed in **row-scan equivalents** (where scanning one row takes 0.42–0.73 µs):
+Measured on the same machine on cold transactions (`docs/chunked-rows-plan.md`, step 5), expressed in **row-scan equivalents** (where scanning one row takes 0.42–0.72 µs):
 
-- **Spread row lookups in ascending ID order:** 56–61 (100k rows), 64–72 (300k), 50–225 (1M), 62–225 (3M). Cost increases as IDs grow sparser; spread lookups break even with a full table scan at roughly 1 in 58 to 1 in 107 rows.
-- **Random row lookups by ID:** 14–22 (1k rows), 58–99 (100k), 530–720 (1M), 1,100–4,100 (3M, exceeding the 16 MiB block client cache).
-- **Prefixed `INTEGER` index search:** 11 (1k rows), 68–84 (100k), 99–164 (1M). `index_count` costs 0.45–0.85× a search.
-- **Unprefixed `TEXT` index search:** 289 (1k rows), ~2,000 (100k), 15,000 (1M)—one row read at each of its `ceil(log2 n)` steps. `index_count` costs roughly one search.
+- **Spread row lookups in ascending ID order:** 9–10 (100k rows), 10–12 (300k), 8–208 (1M), 9–203 (3M). From 1M rows the cost increases as IDs grow sparser (about 12 for 1 row in 16, 24–34 for 1 in 64); spread lookups break even with a full table scan at roughly 1 in 9 to 1 in 12 rows.
+- **Random row lookups by ID:** 6–8 (1k rows), 12 (100k), 126–159 (1M), 185–228 (3M); from 1M the table exceeds the 16 MiB block client cache.
+- **Prefixed `INTEGER` index search:** 14–16 (1k rows), 68–82 (100k), 132–143 (1M). `index_count` costs 0.4–0.8× a search.
+- **Unprefixed `TEXT` index search:** 103 (1k rows), 380–420 (100k), 3,600–3,900 (1M)—one row read at each of its `ceil(log2 n)` steps. `index_count` costs roughly one search.
 - **In-memory row operations:** Holding a row in memory costs 0.18–0.31; testing one held row against another costs 0.19–0.29.
 
 ---

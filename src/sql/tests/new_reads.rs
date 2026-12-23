@@ -1389,12 +1389,13 @@ pub(super) fn cost_of(tx: &Tx<Sim>, text: &str, choices: &Choices) -> (f64, Vec<
 }
 
 /// Section 11's heuristics and costs, on `w` (2,000 rows, `a` the id modulo 400, `b` modulo 2,
-/// `d` modulo 200, each indexed, `c` modulo 7 with none), analysed. `a = 1 OR d = 2` by cost:
+/// `d` modulo 200, `e` modulo 150, `f` modulo 3, each indexed, `c` modulo 7 with none), analysed. `a = 1 OR d = 2` by cost:
 /// joined, 15 rows counted, its cost the two searches its single reads pay, a slot a row and the rows
 /// by id, worked from those reads' own estimates; beside a range of the key, taken by cost,
-/// and with `NewReads::or_by_cost` off not (the range takes something). `a = 1 AND b = 1`:
-/// `b`'s part reads 1,000 slots, past `MET_SHARE` of `a`'s read, so `a` alone; with the share off,
-/// met. Not numbered (nothing counted, not analysed), an `OR` only where the block would
+/// and with `NewReads::or_by_cost` off not (the range takes something). `e = 1 AND f = 1`:
+/// `f`'s part reads 667 slots, 15 + 67, past `MET_SHARE` of `e`'s read, 15 + 141 for its 14 rows,
+/// so `e` alone; with the share off, met, its 5 rows costing 144 in all. `a = 1 AND f = 1`: past
+/// it too. Not numbered (nothing counted, not analysed), an `OR` only where the block would
 /// scan. The `EXPLAIN` lines; the rows the reference's.
 #[test]
 fn several_indexes_weighed() {
@@ -1404,14 +1405,18 @@ fn several_indexes_weighed() {
     let mut tx = db.begin().unwrap();
     run(
         &mut tx,
-        "CREATE TABLE w (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d INTEGER)",
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d INTEGER, \
+         e INTEGER, f INTEGER)",
     )
     .unwrap();
-    for column in ["a", "b", "d"] {
+    for column in ["a", "b", "d", "e", "f"] {
         run(&mut tx, &format!("CREATE INDEX w_{column} ON w ({column})")).unwrap();
     }
     let rows: Vec<String> = (1..=2000)
-        .map(|i| format!("({i}, {}, {}, {}, {})", i % 400, i % 2, i % 7, i % 200))
+        .map(|i| {
+            let (a, b, c, d) = (i % 400, i % 2, i % 7, i % 200);
+            format!("({i}, {a}, {b}, {c}, {d}, {}, {})", i % 150, i % 3)
+        })
         .collect();
     run(
         &mut tx,
@@ -1482,12 +1487,21 @@ fn several_indexes_weighed() {
     let got = lines(&tx, text, &but(|n| n.or_by_cost = false));
     assert!(!got.iter().any(|l| l == "any of:"), "{got:#?}");
     assert!(got.iter().any(|l| l == "index w_pkey: id > 10"), "{got:#?}");
-    // `b`'s part past `MET_SHARE`: `a` alone; met with the share off.
-    let text = "SELECT id FROM w WHERE a = 1 AND b = 1";
+    // The key's part, 400 slots, 15 + 40, over a quarter of `e`'s read and under a half: met.
+    let text = "SELECT c FROM w WHERE e = 1 AND id < 401";
     let got = lines(&tx, text, &chosen);
-    assert!(!got.iter().any(|l| l == "all of:"), "{got:#?}");
+    assert!(got.iter().any(|l| l == "all of:"), "{got:#?}");
+    // `f`'s part past `MET_SHARE`: `e` alone; met with the share off.
+    for text in [
+        "SELECT id FROM w WHERE a = 1 AND f = 1",
+        "SELECT id FROM w WHERE e = 1 AND f = 1",
+    ] {
+        let got = lines(&tx, text, &chosen);
+        assert!(!got.iter().any(|l| l == "all of:"), "{got:#?}");
+    }
+    let text = "SELECT id FROM w WHERE e = 1 AND f = 1";
     let (_, got) = cost_of(&tx, text, &but(|n| n.met_share = false));
-    for line in ["all of:", "index w_a: a = 1", "index w_b: b = 1"] {
+    for line in ["all of:", "index w_e: e = 1", "index w_f: f = 1"] {
         assert!(got.iter().any(|l| l == line), "{line}: {got:#?}");
     }
     assert!(
@@ -1500,6 +1514,8 @@ fn several_indexes_weighed() {
         "SELECT id FROM w WHERE (a = 1 OR d = 2) AND id > 10",
         "SELECT id FROM w WHERE a = 1 AND b = 1",
         "SELECT id FROM w WHERE a = 1 AND b = 0",
+        "SELECT id FROM w WHERE e = 1 AND f = 1",
+        "SELECT c FROM w WHERE e = 1 AND id < 401",
     ] {
         let want = query_with_choices(&mut tx, text, &reference);
         for choices in [

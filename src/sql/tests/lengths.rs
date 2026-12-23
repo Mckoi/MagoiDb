@@ -55,13 +55,13 @@ fn estimates(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<String> {
 #[test]
 fn the_prices_by_length() {
     for (length, want) in [
-        (0.0, 64.0),
-        (1_000.0, 64.0),
-        (300_000.0, 64.0),
-        (1_000_000.0, 90.0),
-        (3_000_000.0, 107.0),
-        (100_000_000.0, 107.0),
-        (f64::NAN, 64.0),
+        (0.0, 10.0),
+        (1_000.0, 10.0),
+        (300_000.0, 10.0),
+        (1_000_000.0, 25.0),
+        (3_000_000.0, 30.0),
+        (100_000_000.0, 30.0),
+        (f64::NAN, 10.0),
     ] {
         assert_eq!(BY_LENGTH.at(length), want, "{length}");
     }
@@ -70,7 +70,7 @@ fn the_prices_by_length() {
     // 1,000,000 to 3,000,000.
     let between = BY_LENGTH.at(2_000_000.0);
     let t = (2.0f64.ln()) / (3.0f64.ln());
-    assert!((between - (90.0 + t * 17.0)).abs() < 1e-9, "{between}");
+    assert!((between - (25.0 + t * 5.0)).abs() < 1e-9, "{between}");
     // Rising, and by no step: one row more moves it by less than a thousandth.
     let mut last = 0.0;
     for n in (250_000..4_000_000).step_by(50_000) {
@@ -101,8 +101,8 @@ fn the_prices_by_length() {
     assert_eq!(choose::factor(1_000), WALK_FACTOR);
 }
 
-/// The executor's choice either side of the factor at 1,000,000 rows (90): 11,111 ids
-/// spread over the table read by id, 11,112 walked; at 300,000 rows (64) as before.
+/// The executor's choice either side of the factor at 1,000,000 rows (25): 39,999 ids
+/// spread over the table read by id, 40,000 walked; and at 300,000 rows (10).
 #[test]
 fn the_executor_reads_by_the_factor_of_the_length() {
     let spread = |n: u64, length: u64| {
@@ -112,11 +112,11 @@ fn the_executor_reads_by_the_factor_of_the_length() {
         let factor = Factor::Measured.at(length);
         by_id(n, span.walked(length, factor), factor)
     };
-    assert!(spread(11_111, 1_000_000));
-    assert!(!spread(11_112, 1_000_000));
-    // At 300,000 rows the factor is 64: 4,687 by id, 4,688 walked.
-    assert!(spread(4_687, 300_000));
-    assert!(!spread(4_688, 300_000));
+    assert!(spread(39_999, 1_000_000));
+    assert!(!spread(40_000, 1_000_000));
+    // At 300,000 rows the factor is 10: 29,999 by id, 30,000 walked.
+    assert!(spread(29_999, 300_000));
+    assert!(!spread(30_000, 300_000));
     // A test's factors force each read at any length.
     let forced = |n: u64, factor: Factor| {
         let mut span = Span::default();
@@ -131,9 +131,9 @@ fn the_executor_reads_by_the_factor_of_the_length() {
 
 /// The estimate by the length: a read of `big_x` gathering 10 rows costs a search (by the
 /// length too, section 5's: 130 at 1,000,000 rows) and 10 rows by id at the length's price
-/// (90 at 1,000,000 rows, 101 at 2,000,000, 107 at 3,000,000), 100 and 64 each where the
+/// (25 at 1,000,000 rows, 28 at 2,000,000, 30 at 3,000,000), 100 and 10 each where the
 /// sections are off; and a lookup of `big` for each of `a`'s 20 rows reads 10 rows each at
-/// the same price as any read's by id (90 at 1,000,000 rows), 64 each where it is off.
+/// the same price as any read's by id (25 at 1,000,000 rows), 10 each where it is off.
 #[test]
 fn the_estimate_prices_by_the_length() {
     let (_c, _magoi, tx) = tables("sql_lengths_estimate");
@@ -145,15 +145,15 @@ fn the_estimate_prices_by_the_length() {
     let point = "SELECT * FROM big WHERE x = 5";
     let search = |length: f64| SEARCH_BY_LENGTH.at(length);
     for (length, tuning, cost) in [
-        (1_000_000, Tuning::ALL, 130.0 + 10.0 * 90.0),
-        (1_000_000, Tuning::NONE, SEARCH + 10.0 * 64.0),
+        (1_000_000, Tuning::ALL, 130.0 + 10.0 * 25.0),
+        (1_000_000, Tuning::NONE, SEARCH + 10.0 * 10.0),
         (
             2_000_000,
             Tuning::ALL,
             search(2e6) + 10.0 * BY_LENGTH.at(2e6).round(),
         ),
-        (3_000_000, Tuning::ALL, 750.0 + 10.0 * 107.0),
-        (100_000, Tuning::ALL, 75.0 + 10.0 * 64.0),
+        (3_000_000, Tuning::ALL, 750.0 + 10.0 * 30.0),
+        (100_000, Tuning::ALL, 75.0 + 10.0 * 10.0),
     ] {
         let want = format!(
             "estimate: 10 rows read (guessed), 10 kept, cost {}",
@@ -174,10 +174,10 @@ fn the_estimate_prices_by_the_length() {
     assert_eq!(Choices::default().tuned(), Tuning::ALL);
     assert_eq!(
         estimates(&tx, point, &off),
-        ["estimate: 10 rows read (guessed), 10 kept, cost 740"]
+        ["estimate: 10 rows read (guessed), 10 kept, cost 200"]
     );
     // A lookup's rows are priced as any read's by id (gate 2): 20 outer rows, each 10 rows
-    // of `big` by its index on `x`, a search and 10 rows at 90 at 1,000,000 rows; 64 where
+    // of `big` by its index on `x`, a search and 10 rows at 25 at 1,000,000 rows; 10 where
     // off.
     let join = "SELECT * FROM a JOIN big ON big.x = a.x";
     let lookups = |tuning: Tuning| Choices {
@@ -187,7 +187,7 @@ fn the_estimate_prices_by_the_length() {
         tuning: Some(tuning),
         ..Choices::default()
     };
-    for (tuning, search, per) in [(Tuning::ALL, 130.0, 90.0), (Tuning::NONE, SEARCH, 64.0)] {
+    for (tuning, search, per) in [(Tuning::ALL, 130.0, 25.0), (Tuning::NONE, SEARCH, 10.0)] {
         let lines = estimates(&tx, join, &lookups(tuning));
         let step = (lines.iter())
             .find(|l| l.starts_with("estimate: for 20 outer rows"))
@@ -199,7 +199,7 @@ fn the_estimate_prices_by_the_length() {
         );
     }
     // The lookup's price against holding: at 1,000,000 rows, 20 outer rows, a lookup each
-    // (20,600, and `a`'s scan, 20) is cheaper than reading `big` once and trying every row
+    // (7,600, and `a`'s scan, 20) is cheaper than reading `big` once and trying every row
     // (1,000,000 and 0.3 for each of 20,000,000 pairs).
     let chosen = Choices {
         lengths: Some(vec![20, 1_000_000]),
@@ -211,8 +211,8 @@ fn the_estimate_prices_by_the_length() {
         lines,
         [
             "estimate: 20 rows read (guessed), 20 kept, cost 20",
-            "estimate: for 20 outer rows, 10 rows read each (guessed), 10 kept, cost 20600",
-            "estimate: 200 rows, cost 20620",
+            "estimate: for 20 outer rows, 10 rows read each (guessed), 10 kept, cost 7600",
+            "estimate: 200 rows, cost 7620",
         ]
     );
 }

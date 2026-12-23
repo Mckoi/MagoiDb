@@ -13,7 +13,7 @@ use crate::model::tables::handle::LogEntry;
 use crate::model::tables::lease::{finish, prepare};
 use crate::model::tables::{
     Column, Db, Error, Index, LOG, STAMP, Table, TableDef, Type, Value, index_key, large_key,
-    rows_key, sequence_key, table_keys,
+    rows_keys, sequence_key, table_keys,
 };
 
 fn columns() -> Vec<Column> {
@@ -384,7 +384,7 @@ fn the_whole_table_path_takes_what_the_proposal_removed() {
     large.encode(&mut bytes);
     assert!(log.windows(bytes.len()).any(|w| w == bytes));
 
-    // B deletes every row: the rows record and the index go.
+    // B deletes every row: the chunks of the rows and the index go.
     let mut a = db.begin().unwrap();
     let mut b = db.begin().unwrap();
     a.insert(&u, &row(2, Value::Null)).unwrap();
@@ -393,7 +393,7 @@ fn the_whole_table_path_takes_what_the_proposal_removed() {
     a.commit().unwrap();
     let head = b.commit().unwrap();
     let raw = db.partition().view_at(head.index).unwrap();
-    assert_eq!(raw.len(rows_key(t.id())).unwrap(), 0);
+    assert_eq!(raw.keys(rows_keys(t.id())).count(), 0);
     assert_eq!(raw.len(index_key(t.id(), 1)).unwrap(), 0);
     assert_eq!(by_k(&db, head, &u).len(), 2);
 }

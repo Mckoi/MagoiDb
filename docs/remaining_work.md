@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 22 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 23 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -43,10 +43,13 @@ rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every s
 December 2026; section 1), an `IN` of constants searched (`docs/sql-in-list-plan.md`, every
 step, 22 December 2026; section 1), `Welcome` giving the limits it left out
 (`docs/welcome-limits-plan.md`, every step, 22 December 2026; section 1), and a subquery in `FROM`
-read as its rows are made (`docs/sql-from-rows-plan.md`, every step, 22 December 2026; section 1). Section 8
+read as its rows are made (`docs/sql-from-rows-plan.md`, every step, 22 December 2026; section 1), and
+a table's rows in chunks (`docs/chunked-rows-plan.md`, 23 December 2026, every step but `repack`;
+section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
-in. Nothing
-is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
+in. One
+thing is to be done next, a measurement of the planner's older constants (section 2); every other
+item is for the user to take up or leave. Sections 1 and 3 are a
 record, of the plans built and of the user's decisions, and hold nothing open; what is left is in
 sections 4, 5, 7 and 8. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
@@ -54,6 +57,19 @@ and the rules (the user makes every commit; no compatibility between versions is
 ## 1. Plans built, a record
 
 Every plan here is built, the latest first. What each leaves is in sections 5 and 8.
+
+**A table's rows in chunks**: `docs/chunked-rows-plan.md`, written on 22 December 2026 against
+`71bd643`, **built by 23 December, its seven steps but `repack`** (step 6, left at its gate), its
+eleven assumptions confirmed by the user, the last with a change. A table's rows are records of about
+4,096 bytes, each under the highest row id it may hold, in place of one record searched by halving, so
+that a row is found in one walk of the tree; the tree has a cursor that goes on into the next record
+and a walk of the records two versions hold differently. Measured on the laptop server, a prototype
+against the tree before at 1,000,000 rows: a row by id 3.6 times as fast, an index search and its row
+2.9, a commit of one update 6.6 to 7.1 ms from 9.5 to 13.3, a fresh scan as long, the scans after
+updates, turnover, inserts of four clients and deletes 1 to 9% faster, and one after 150,000 updates
+8% slower; at 100,000 rows a scan after turnover was up to 17% slower at the mean and one after the
+clients' inserts 9%. The planner's prices were measured again and set (section 3). What it leaves is
+in section 5, "The table model", and section 8, "What the chunked rows leave".
 
 **A subquery in `FROM` read as its rows are made**: `docs/sql-from-rows-plan.md`, written on 22
 December 2026 against `c96b5b6`, **built the same day, its four steps**, its ten assumptions confirmed
@@ -550,6 +566,29 @@ later (section 5 below).
 
 ## 2. To do now
 
+**The planner's older constants measured again** (the user, 23 December 2026): **not started**. The
+near-term objective, to be done before more work on the planner. `docs/chunked-rows-plan.md` made a row
+read by its id cheaper and set its price and a probe's again, but these were set on the old layout: how
+an ordered read is weighed against a sort (`OUT_OF_ORDER`, `EXPECTED_TIMES`, `ON_A_GUESS`), when a
+lookup is batched and by how many rows (`BATCH_LENGTH`, `BATCH_ROWS`), and a hop's search
+(`HOP_SEARCH`). A constant that is off makes a query slower, never wrong.
+
+- **Run**, on the laptop server, a copy of the tree as it is then, in a release build: part seven of
+  `src/sql/tests/costs.rs` whole (`sql_costs_part_seven`), and of part eight B the batches and the hops
+  alone (`sql_costs_part_eight_b`, `SQL_COSTS_EIGHT=batched,hops`). Some 2 to 3 hours, by the runs of
+  30 November to 2 December 2026: part seven took 1.3, and most of eight B's 5.6 went to its `LIKE`
+  cases, left out here.
+- **Look first at** `BATCH_LENGTH`, 300,000 rows: a row at random there now costs about 14 rows walked,
+  in two rounds of three, so a batch may gain nothing at that length. Then at the three that weigh an
+  ordered read. Little is expected of `HOP_SEARCH`, since indexes are stored as they were, or of
+  `BATCH_ROWS`.
+- **Then** new values are proposed where the runs show one off, with the plans that move, and the user
+  decides.
+- **Not in it**: part eight A (11 hours or more, some of its cases stopped or capped) and the rest of
+  eight B, so `OUTER_STEM`, `TRIAL_SHARE`, `KEPT` and `ITEM_SET_MAKING` stay as they are; and
+  statistics of how an index's order follows the ids', which would gain more than any constant and
+  needs a plan of its own (section 8, "What the chunked rows leave").
+
 **The SQL server keeps its last administrator** (the user, 21 December 2026): **built the same day**.
 A `DropProfile` or a `PutProfile` that would leave no enabled administrator is refused,
 `LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
@@ -573,10 +612,8 @@ server's directory read an open file that the server had just replaced with the 
 sync now have the default request timeouts (`synced`, `src/engine/tests/support.rs`), the sync thread's
 test among them, and the scan passes over a file that is gone.
 
-One plan is part built: `docs/chunked-rows-plan.md` (22 December 2026), a table's rows in
-records of about a leaf each, keyed by row id. Its eleven assumptions are confirmed; its
-measurement on the laptop server met every bar, its gate is passed, and the tree's two reads
-(step 2) are built; the rows in chunks (step 3) are next. The last plan built,
+The last plan built, `docs/chunked-rows-plan.md` (section 1), leaves what is in section 5, "The
+table model", and section 8, "What the chunked rows leave". The one before it,
 `docs/sql-from-rows-plan.md` (section 1), leaves what is in section 8, "What the from-rows plan
 leaves". The one before it, `docs/welcome-limits-plan.md` (section 1), leaves what is in
 section 5, "The SQL server". The one before it, `docs/sql-in-list-plan.md` (section 1), leaves what is in
@@ -592,6 +629,13 @@ under `magoidb`, and a license and a root `README.md` were added.
 
 Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
 latest first.
+
+**The planner's prices with rows in chunks, and `repack`, the gates of steps 5 and 6 of
+`docs/chunked-rows-plan.md`**: **decided by the user on 23 December 2026**, each as recommended. A
+row by id is priced at 10 up to 300,000 rows, 25 at 1,000,000 and 30 at 3,000,000, and a probe at 9
+to 300; `MET_SHARE` is a half, from a quarter; and `repack` is left unbuilt. The other choices were
+11 at every length, which took a read in a shuffled index's order that is three times as slow at
+1,000,000 rows, and 90 there, which left other gains.
 
 **How many subqueries in `FROM` hand their rows on at a time, step 4's gate of
 `docs/sql-from-rows-plan.md`**: two, **kept as built by the user on 22 December 2026**, no case measured
@@ -1367,8 +1411,21 @@ defaults are under the SQL schema below.
 - **The column layout**: a sorted list of row ids gives each row a position, each fixed-width
   column is a list of slots at those positions and each TEXT column a map from row id. It needs
   a fixed-width list whose width is known at run time. And **a row a record**, a third layout,
-  found in one walk and merged by the record rules at a block a row, to be measured beside the
-  others.
+  found in one walk (as a row is now, in chunks) and merged by the record rules at a block a row, to
+  be measured beside the others.
+- **What the chunked rows leave** (`docs/chunked-rows-plan.md`, section 10):
+  - **`repack`**, a call that would join a table's short chunks (its section 5): left unbuilt at its
+    gate (the user, 23 December 2026), since the scan after four of five rows were deleted met its
+    bar. To be taken up if space is to be got back, or workloads delete more heavily.
+  - **Indexes in chunks**: they are searched by halving still, but counts and `index_at` need
+    positions across records, and many rows of one value would share one key.
+  - **A public collection over a range of keys**, a sorted map in chunks.
+  - **Entries without the escape**: a chunk is read whole, so an entry could carry its length.
+  - **A range of keys removed in one edit**, for `drop_table`, which removes each chunk: 82 ms at
+    1,000,000 rows and 275 at 3,000,000, before its commit, where one record took under 1.
+  - **The merge taking a table by its chunks**: rows changed in chunks the head left alone need no
+    replay, but the indexes do.
+  - **`View::get` in one walk**, not three.
 - **Indexes in descending order, or on part of a value.**
 - **Merging changes to different columns of one row.**
 - **The merge function keeping parsed schemas** between commits.
@@ -1490,8 +1547,9 @@ the user on 24 November 2026). For `WHERE a = 10 AND b = 50` with an index on ea
 reads both indexes' ranges, merges their ids (`Ids::Sorted`, which the executor already runs and
 the tests prove against the scan), and reads only the rows of both. It pays when each condition
 alone matches many rows and both together few: an index slot is 8 or 16 bytes beside its
-neighbours, while a row read by its id is a search of the rows record (about 40 rows walked, by
-step 3's first look) with its large values. On 100,000 rows where `a = 10` and `b = 50` each match
+neighbours, while a row read by its id was a search of the rows record (about 40 rows walked, by
+step 3's first look; a walk to its chunk since 23 December 2026, some 10) with its large values. On
+100,000 rows where `a = 10` and `b = 50` each match
 2,000 and both 10, one index and the filter read 2,000 rows by id, about 80,000 rows walked, near a
 scan; the intersection reads 4,000 slots, sorts them and reads 10 rows. It does not pay when one
 condition is already narrow (read its few rows and filter), when neither is (the result is large,
@@ -2423,7 +2481,8 @@ its own; what reaches it from outside is the tail and the conditions of the firs
   (`docs/sql-ordered-reads-plan.md`, gate 1, 30 November 2026, left for later by the user):
   at 1,000,000 orders, the far end of a join in order (`WHERE o.far = 1 ORDER BY u.id LIMIT
   10`, the kept users last in the order) gave up after 400 users whose lookups cost about
-  4,700 rows walked each, where the estimate prices a row of a lookup at `BY_LENGTH`'s 90 (a
+  4,700 rows walked each, where the estimate priced a row of a lookup at `BY_LENGTH`'s 90, 25 since the
+  chunked rows (a
   row at random past the block cache costs 470 to 720, the heuristics plan's part five): the
   budget's work came to about twice the sort, 3.06 times the sort in all not analysed, 1.21
   analysed. Pricing those lookups as rows at random would turn it away; the heuristics plan's
@@ -2801,8 +2860,9 @@ From step 13, a read of an index alone (its section 14):
 From step 14, lookups batched (its section 7):
 
 - **`BATCH_IDS` past a walk's crossing** (gate 2 set `BATCH_ROWS` at 4,096 and kept
-  `BATCH_IDS`): a batch stops growing once its ids pass `BATCH_IDS` (16,384), above `length /
-  factor` at 300,000 rows (4,687) and 1,000,000 (11,111), where a batch's ids are read by a walk
+  `BATCH_IDS`): a batch stops growing once its ids pass `BATCH_IDS` (16,384), then above `length /
+  factor` at 300,000 rows (4,687) and 1,000,000 (11,111; at the prices of 23 December 2026 it is
+  30,000 and 40,000, so `BATCH_IDS` lies below it now), where a batch's ids are read by a walk
   of the table; so a batch of a lookup of many rows a value walks the whole table for each
   batch. Part B's lookup of 100 rows a value (`b.h = i / 100`, its ids side by side, so that
   unbatched each lookup is one short walk, `Stream::Walk`) was 2 to 3 times slower batched at
@@ -2863,7 +2923,8 @@ From gate 2 (2 December 2026, the user's decisions, after part eight B):
   value) to lookups kept; analysed, chosen right in all 14 cases.
 - **A lookup by id at random, unbatched, past the store's cache** (gate 1's item 8): about 1,100
   to 1,270 rows walked at 1,000,000 rows, priced 220 (a search and `BY_LENGTH`'s 90); batched in
-  4,096 rows, about 250. A lookup no batch takes (kept, in a group, a chain's link, under
+  4,096 rows, about 250. (Measured before the rows were in chunks;
+  priced 155 since.) A lookup no batch takes (kept, in a group, a chain's link, under
   `BATCH_FIRST` outer rows, more than one row a value) is priced some five times short there.
 - **Hops not measured**: `HOP_SEARCH` was measured on a hop that reads no row with its `count(*)`
   at 100,000 and 1,000,000 rows; a hop that reads its row, a `min` or `max` end (still priced a
@@ -2916,6 +2977,28 @@ From the review's second look (2 December 2026):
 - **No index weighed for an order with no `LIMIT`**: the pick weighs no index read alone that
   holds the keys against the `WHERE`'s index, so `SELECT a FROM z WHERE a = 1 ORDER BY b` reads
   `z_a`, which holds no `b`, and sorts, where an index of `(a, b)` read alone would not.
+
+### What the chunked rows leave
+
+`docs/chunked-rows-plan.md` (23 December 2026), step 5: the prices of a row by id and of a probe were
+measured again and set; what is left of the table's own is in section 5, "The table model".
+
+- **`MET_SHARE`, a half, was tried beside a quarter alone**, on part six's 41 queries, and narrowly lets
+  in the query it was raised for: in 1a of `tests/costs.rs` (`p = 3 AND q = 7`, 1,000,000 rows) the second index's part costs 10,130
+  against a limit of 12,565. A second index a quarter less selective is left out, and the read of one
+  index then took 148 to 176 ms where both took 3.8.
+- **Numbers set on the old layout and not touched**: `HOP_SEARCH`, `OUTER_STEM`, `TRIAL_SHARE`,
+  `KEPT`, `BATCH_LENGTH`, `BATCH_ROWS`, `BATCH_ONE_ROW`, `EXPECTED_TIMES`, `ON_A_GUESS`,
+  `OUT_OF_ORDER` and `ITEM_SET_MAKING`. Each compares reads of rows by id, which are now cheaper, with
+  walks, which are not. Parts seven and eight of `tests/costs.rs`, which set most of them, were not
+  run again, and part six not at 3,000,000 rows. The shorter run of them is the next thing to do
+  (section 2).
+- **One price for ids near and far**: from 1,000,000 rows, past the block cache, a row by id among
+  ids far apart, or in an index's order, costs 125 to 320 rows walked, and among ids near each other
+  10 to 12. 25 and 30 stand between. So `ORDER BY w LIMIT 1250`, `w` rising with the ids, is sorted
+  where its index is 12 times as fast (61 ms against 704), since the same price would take the same
+  read of a shuffled column, three times as slow as its sort. Telling them apart needs statistics of
+  how an index's order follows the ids'.
 
 ### What the select item's plan leaves
 

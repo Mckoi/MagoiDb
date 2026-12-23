@@ -9,15 +9,15 @@
 //!    - `Create`: the catalog, the table ids and the schema count must be as in the
 //!      base; all three are taken from the proposal, with the record of index names,
 //!      the new table's schema and sequence.
-//!    - `Drop`: the table's schema and rows record must be as in the base, then the
+//!    - `Drop`: the table's schema and every chunk of its rows must be as in the base, then the
 //!      same as `Create`; the three are taken, and every key of the table is removed.
 //!    - `Alter` (`docs/schema-change-plan.md`, section 7): the schema count must be as
 //!      in the base, so no other commit changed a schema since, and it is taken, with
 //!      the record of index names. The
 //!      proposal's schema must follow from the base's by the handle's changes, or the
 //!      log does not read; it is taken. Each index it dropped loses its record; each it
-//!      added is taken from the proposal if the head left the table's rows record as in
-//!      the base, and is otherwise caught up (below).
+//!      added is taken from the proposal if the head left the table's rows as in the
+//!      base (every chunk of them, `Merge::unchanged_range`), and is otherwise caught up (below).
 //!    - `Stats` (`docs/sql-statistics-plan.md`, section 5): where the merged tree has no
 //!      schema for the table, the entries before it replayed, the head dropped it, and
 //!      the entry is dropped from the stored log; where the head left the table's
@@ -29,17 +29,19 @@
 //!      the base's for the index to be right.
 //!    - `Row` and `Large`: gathered by table. Each must follow its table's `Table`
 //!      entry, or the log does not read.
-//! 4. **Each table with row entries**: if the head left its rows record as in the base
-//!    (the whole-table path), its rows record, every index of its schema and every
-//!    `Large` key are taken from the proposal, and no row is read. Otherwise four
+//! 4. **Each table with row entries**: if the head left every chunk of its rows as in the
+//!    base (the whole-table path), each chunk the proposal changed, every index of its
+//!    schema and every `Large` key are taken from the proposal, and no row is read. Two
+//!    commits may have cut the chunks differently; the merge works by rows, and relies on
+//!    the chunks' fences alone (`store.rs`). Otherwise four
 //!    passes over the table's row entries:
 //!    1. *Check.* Each row on the merged tree must have the version the transaction
 //!       saw, or be absent for an insert, or it is a serialization failure of the row.
 //!    2. *Take out.* Each row that was there, and whose values in an index change or
 //!       which goes, is taken out of that index, while the rows still hold their old
 //!       values.
-//!    3. *Write.* Each row is read from the proposal and put in the merged rows
-//!       record, or removed; each `Large` key is taken.
+//!    3. *Write.* Each row is read from the proposal and put in the merged tree's
+//!       chunks, or removed; each `Large` key is taken.
 //!    4. *Put in.* Each row that is there now is put in each index it left, or is new
 //!       to. A unique index that holds another row with the same key is a constraint
 //!       violation of the index and the row.
@@ -96,11 +98,11 @@ use std::sync::Arc;
 use super::handle::LogEntry;
 use super::index::{Ix, Probes};
 use super::schema::{Collations, Schema};
-use super::store::{Shape, Stored};
+use super::store::{DEFAULT_CHUNK_MAX, Shape, Stored};
 use super::value::Cell;
 use super::{
     CATALOG, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog,
-    index_key, large_key, rows_key, schema_key, sequence_key, stats_key, table_keys,
+    index_key, large_key, rows_keys, schema_key, sequence_key, stats_key, table_keys,
 };
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
@@ -220,6 +222,8 @@ pub struct Tables {
     whole_table: bool,
     /// Whether each merge keeps a cache of the rows its index searches read.
     probe_cache: bool,
+    /// The most bytes of a chunk of rows a merge leaves with more than one row.
+    chunk_max: usize,
     /// The most changed rows a catch-up fixes in an index with a prefix in its slots,
     /// and in one without.
     catch_up: (usize, usize),
@@ -261,6 +265,7 @@ impl Tables {
             collations,
             whole_table: true,
             probe_cache: false,
+            chunk_max: DEFAULT_CHUNK_MAX,
             catch_up: (CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN),
             catch_up_log_bytes: CATCH_UP_LOG_BYTES,
             #[cfg(test)]
@@ -314,6 +319,16 @@ impl Tables {
         }
     }
 
+    /// The same function, whose merges cut a chunk of rows of more than `bytes`, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn with_chunk_max(self, bytes: usize) -> Self {
+        Self {
+            chunk_max: bytes,
+            ..self
+        }
+    }
+
     /// Registers this function under the type, in place of any there: each partition
     /// server's worker gets a copy.
     pub fn register<S: BlockStore + 'static>(self, registry: &mut Registry<S>) {
@@ -325,13 +340,8 @@ impl Tables {
     #[cfg(test)]
     pub(crate) fn without_whole_table_path(collations: Collations) -> Self {
         Self {
-            collations,
             whole_table: false,
-            probe_cache: false,
-            catch_up: (CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN),
-            catch_up_log_bytes: CATCH_UP_LOG_BYTES,
-            #[cfg(test)]
-            paths: None,
+            ..Self::new(collations)
         }
     }
 
@@ -403,7 +413,9 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
                 merge.take(sequence_key(table))?;
             }
             LogEntry::Drop { table, .. } => {
-                if !merge.unchanged(schema_key(table))? || !merge.unchanged(rows_key(table))? {
+                if !merge.unchanged(schema_key(table))?
+                    || !merge.unchanged_range(rows_keys(table))?
+                {
                     return Err(serialization(table, 0));
                 }
                 take_catalog(merge)?;
@@ -563,7 +575,7 @@ fn replay_alter<S: BlockStore>(
         .collect::<Result<Vec<_>, _>>()?;
     // The proposal's index is in the order of the base's rows: right as it is if the
     // head left them alone.
-    if merge.unchanged(rows_key(table))? {
+    if merge.unchanged_range(rows_keys(table))? {
         for ix in &indexes {
             merge.take(ix.key())?;
         }
@@ -744,7 +756,7 @@ fn key_in<S: Snapshot>(
         .map(Some)
 }
 
-/// Merges one table's rows: by the whole-table path if the head left its rows record
+/// Merges one table's rows: by the whole-table path if the head left every chunk of them
 /// as in the base, and by the four passes otherwise.
 fn merge_table<S: BlockStore>(
     merge: &mut Merge<'_, S>,
@@ -757,7 +769,7 @@ fn merge_table<S: BlockStore>(
     let Some(schema) = catalog::schema(&*merge, table)? else {
         return Err(serialization(table, 0));
     };
-    let whole = function.whole_table && merge.unchanged(rows_key(table))?;
+    let whole = function.whole_table && merge.unchanged_range(rows_keys(table))?;
     #[cfg(test)]
     if let Some(paths) = &function.paths {
         let path = if whole { &paths.whole } else { &paths.passes };
@@ -772,7 +784,7 @@ fn merge_table<S: BlockStore>(
             .collect::<Vec<_>>();
         return replay_rows(
             merge,
-            &schema.shape(table),
+            &schema.shape(table).cutting_at(function.chunk_max),
             &indexes,
             probes.as_deref(),
             rows,
@@ -780,7 +792,7 @@ fn merge_table<S: BlockStore>(
     }
     // Every change to a row writes its entry again, and an index or a large value
     // changes only with a row of its table: so the head left them all as in the base.
-    merge.take(rows_key(table))?;
+    merge.take_range(rows_keys(table))?;
     for index in &schema.indexes {
         merge.take(index_key(table, index.id))?;
     }

@@ -136,8 +136,8 @@ test a-subquery-as-a-key {
 }
 
 # An order read through the index the assignment writes, each new place just ahead of the
-# read: each row is taken once. 512 rows, so that the read runs at all: on fewer its budget,
-# `n / 64` rows by id, is under the window, and the rows are sorted.
+# read: each row is taken once. 512 rows, so that the read runs at all: on 30 or fewer its
+# budget, `n / 10` rows by id, is not past the window, and the rows are sorted.
 test an-order-through-the-index-written {
     CREATE TABLE g (id INTEGER PRIMARY KEY, a INTEGER);
     CREATE INDEX g_a ON g (a);

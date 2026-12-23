@@ -392,15 +392,15 @@ test several-indexes-past-a-first-column-and-alone {
         '    filter: x = 5 OR id < 4'
         'output: "count(*)" INTEGER = count(*), "sum(z)" INTEGER = sum(z)'
     }
-    EXPLAIN SELECT count(*), sum(z) FROM m WHERE x = 5 AND y < 55;
+    EXPLAIN SELECT count(*), sum(z) FROM m WHERE x = 2 AND y < 25;
     @columns plan TEXT
     @rows ordered {
         'group'
         '  aggregates: count(*), sum(z)'
         '  search m'
         '    all of:'
-        '      index m_x: x = 5'
-        '      index m_y: y > NULL AND y < 55'
+        '      index m_x: x = 2'
+        '      index m_y: y > NULL AND y < 25'
         '    ids: sorted'
         '    columns: z'
         'output: "count(*)" INTEGER = count(*), "sum(z)" INTEGER = sum(z)'
@@ -415,7 +415,7 @@ test several-indexes-past-a-first-column-and-alone {
         '    ids: sorted'
         '    columns: id, s'
         '    filter: s = 3'
-        '    gives up after: 1 values of g, then: a scan'
+        '    gives up after: 3 values of g, then: a scan'
         'output: "count(*)" INTEGER = count(*), "sum(id)" INTEGER = sum(id)'
     }
     EXPLAIN SELECT g FROM h WHERE g > 7 ORDER BY g LIMIT 3;
@@ -510,7 +510,7 @@ test past-a-first-column-to-its-end {
         '  count(*) from: the length of index q_pkey'
         '  min(s) from: the first of index q_s: all'
         '  max(s) from: the last of index q_s: all'
-        '    estimate: 2048 rows read (guessed), 1 kept, cost 159'
+        '    estimate: 2048 rows read (guessed), 1 kept, cost 51'
         'output: "count(*)" INTEGER = count(*), "min(s)" INTEGER = min(s), "max(s)" INTEGER = max(s)'
     }
     EXPLAIN ESTIMATE SELECT s, count(*) FROM q GROUP BY s;
@@ -533,7 +533,7 @@ test past-a-first-column-to-its-end {
         '  columns: id, at, z'
         '  filter: at = 123 AND z = 3'
         '  gives up after: 4 values of s, then: a scan'
-        '  estimate: 1 rows read (statistics), 1 kept, cost 428'
+        '  estimate: 1 rows read (statistics), 1 kept, cost 144'
         'output: id INTEGER = id'
     }
     EXPLAIN ESTIMATE SELECT id FROM q WHERE id < 3 AND at < ALL (SELECT s FROM q);
@@ -544,7 +544,7 @@ test past-a-first-column-to-its-end {
         '  columns: id, at'
         '  filter: at < ALL (subquery 0)'
         '    subquery 0, its edges from: index q_s: all'
-        '  estimate: 2 rows read (counted), 1 kept, cost 2192'
+        '  estimate: 2 rows read (counted), 1 kept, cost 2084'
         'output: id INTEGER = id'
     }
 }

@@ -378,10 +378,10 @@ fn none_on() -> Choices {
 /// Sections 4 and 5: `ORDER BY u.id, o.at LIMIT 3` held by `orders_user` through the class
 /// of `o.user_id = u.id`, read whole in its order, `users` looked up by id. Worked by hand:
 /// the join gives 2,000 rows, one a row of `orders`, so 3 of its 2,000 are expected; the
-/// first step a search of a table of 2,000 rows and 3 rows by id, 64 each; three lookups of
+/// first step a search of a table of 2,000 rows and 3 rows by id, 10 each; three lookups of
 /// `users_pkey`, each a search of a table of 200 rows, 11, and a row by id. The bar, the
-/// cheapest loops sorted, `orders` scanned and `users` held, is past 100,000 tries; at four
-/// times the rows the read costs some 1,100, within it. Its budget is 12 rows of `orders`;
+/// cheapest loops sorted, `users` scanned and `orders` looked up, is some 23,000; at four
+/// times the rows the read costs some 400, within it. Its budget is 12 rows of `orders`;
 /// it reads 3 rows of each by id, and gives the sort's rows.
 #[test]
 fn a_join_read_in_its_keys_order() {
@@ -399,21 +399,21 @@ fn a_join_read_in_its_keys_order() {
             "  sort u.id, o.at",
             "    join",
             "      gives up after: 12 rows of orders AS o, then:",
-            "        scan orders AS o",
-            "          columns: user_id, at",
-            "        hold users AS u",
+            "        scan users AS u",
             "          columns: id, name",
-            "          joining: o.user_id = u.id",
+            "        lookup orders AS o",
+            "          index orders_user, for each outer row: user_id = u.id",
+            "          columns: user_id, at",
             "      search orders AS o",
             "        index orders_user: all",
             "        ids: index order",
             "        columns: user_id, at",
-            "        estimate: 3 rows read (guessed), 3 kept, cost 208",
+            "        estimate: 3 rows read (guessed), 3 kept, cost 46",
             "      lookup users AS u",
             "        index users_pkey, for each outer row: id = o.user_id",
             "        columns: id, name",
-            "        estimate: for 3 outer rows, 1 rows read each (unique), 1 kept, cost 226",
-            "      estimate: 3 rows, cost 433",
+            "        estimate: for 3 outer rows, 1 rows read each (unique), 1 kept, cost 64",
+            "      estimate: 3 rows, cost 109",
             "output: name TEXT = u.name, at INTEGER = o.at",
         ]
     );
@@ -430,16 +430,18 @@ fn a_join_read_in_its_keys_order() {
     assert_eq!(rows, sorted);
     assert_eq!(read, (6, 0));
     // A test's factors: 0 never gives up; `u64::MAX` gives up before the first row and
-    // reads the fallback, the scan and the held table, sorted.
+    // reads the fallback, sorted: `users` scanned, and for each of its 200 rows the walk of
+    // `orders` from its first order to its last, 1,801 rows.
     let (at_zero, read) = rows_read(&mut tx, text, &chosen, Factor::Fixed(0), false);
     assert_eq!((at_zero, read), (sorted.clone(), (6, 0)));
     let (at_max, read) = rows_read(&mut tx, text, &chosen, Factor::Fixed(u64::MAX), false);
     assert_eq!(at_max, sorted);
-    assert_eq!(read, (0, 2_200));
-    // The one-row budget: one row of `orders` by id, then the fallback.
+    assert_eq!(read, (0, 200 + 200 * 1_801));
+    // The one-row budget: one row of `orders` by id and its user, then the fallback, each
+    // user's ten orders by id.
     let (one, read) = rows_read(&mut tx, text, &chosen, Factor::Fixed(0), true);
     assert_eq!(one, sorted);
-    assert_eq!(read, (2, 2_200));
+    assert_eq!(read, (2 + 2_000, 200));
     // Backwards: `ORDER BY o.at DESC` through `orders_at`.
     let text = "SELECT u.name, o.at FROM users u JOIN orders o ON o.user_id = u.id \
                 ORDER BY o.at DESC LIMIT 3";
@@ -462,8 +464,8 @@ fn a_join_read_in_its_keys_order() {
 
 /// Section 5's margin: under `u.city = 3`, which keeps a twentieth of `users` by the guess,
 /// the join gives 100 rows, so `ORDER BY o.at DESC LIMIT 10` expects 200 rows of `orders`,
-/// each a row by id and a lookup, some 27,800, past the bar, `users` scanned and `orders`
-/// looked up for its 10 rows, 6,758 (its slots read priced: `docs/sql-new-reads-plan.md`,
+/// each a row by id and a lookup, some 6,200, past the bar, `users` scanned and `orders`
+/// looked up for its 10 rows, 1,358 (its slots read priced: `docs/sql-new-reads-plan.md`,
 /// section 2): turned away. With the margin off it is taken, the
 /// first way, `orders_at` backwards, and gives the same rows.
 #[test]
@@ -474,16 +476,9 @@ fn the_margin_turns_a_join_away() {
     let chosen = unkeyed();
     let (lines, estimate) = explained(&tx, text, &chosen);
     assert!(!lines.iter().any(|l| l.contains("gives up")), "{lines:#?}");
-    assert!((estimate.cost - 6_758.0).abs() < 1.0, "{estimate:?}");
-    // With the key: `orders` scanned and `users` held and keyed, some 2,900.
-    let (lines, estimate) = explained(&tx, text, &Choices::default());
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.trim() == "keyed by: o.user_id = u.id"),
-        "{lines:#?}"
-    );
-    assert!((estimate.cost - 2_901.0).abs() < 1.0, "{estimate:?}");
+    assert!((estimate.cost - 1_358.0).abs() < 1.0, "{estimate:?}");
+    // With the key the same: `orders` scanned and `users` held and keyed is some 2,900.
+    assert_eq!(explained(&tx, text, &Choices::default()).0, lines);
     let unmargined = Choices {
         in_order: Some(InOrder {
             margin: false,
@@ -751,16 +746,16 @@ fn runs_tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     (c, engine, tx)
 }
 
-/// Section 8 on one table: `ORDER BY a, b LIMIT 3` on an index of `a` alone, read whole in
+/// Section 8 on one table: `ORDER BY a, b LIMIT 40` on an index of `a` alone, read whole in
 /// `a`'s order, each run of one `a` sorted by `b`. Not analysed, a run is the guess, 10 rows:
-/// 13 rows expected, at four times them some 3,350, past `ON_A_GUESS` of the scan's 8,000
-/// (2,000): sorted. Analysed, a run is 4 rows a value: 7 rows expected, some 1,800 at the
-/// margin, within the scan's: in order, the first run's 4 rows and the next's first read by
+/// 50 rows expected, at four times them some 2,040, past `ON_A_GUESS` of the scan's 8,000
+/// (2,000): sorted. Analysed, a run is 4 rows a value: 44 rows expected, some 1,800 at the
+/// margin, within the scan's: in order, ten runs' 40 rows and the next's first read by
 /// id. With the heuristic off, a guessed run is never taken; with the section off, sorted.
 #[test]
 fn an_index_that_holds_the_first_keys() {
     let (_c, _magoi, mut tx) = runs_tables("sql_in_order_runs");
-    let text = "SELECT id, a, b FROM big ORDER BY a, b LIMIT 3";
+    let text = "SELECT id, a, b FROM big ORDER BY a, b LIMIT 40";
     let chosen = Choices::default();
     let guessed = trimmed(&tx, text, &chosen);
     assert!(
@@ -773,7 +768,7 @@ fn an_index_that_holds_the_first_keys() {
     assert_eq!(
         got[..6],
         [
-            "limit 3",
+            "limit 40",
             "sort a, b",
             "in order: the first 1 of 2 keys",
             "search big",
@@ -784,7 +779,7 @@ fn an_index_that_holds_the_first_keys() {
     let (rows, read) = rows_read(&mut tx, text, &chosen, Factor::Measured, false);
     let (sorted, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
     assert_eq!(rows, sorted);
-    assert_eq!(read, (5, 0));
+    assert_eq!(read, (41, 0));
     // Every budget gives the sort's rows.
     for (factor, one_row) in [(Factor::Fixed(0), true), (Factor::Fixed(u64::MAX), false)] {
         let (rows, _) = rows_read(&mut tx, text, &chosen, factor, one_row);
@@ -821,7 +816,7 @@ fn an_index_that_holds_the_first_keys() {
     ] {
         run(&mut tx, text).unwrap();
     }
-    let text = "SELECT id, a, b FROM huge ORDER BY a, b LIMIT 3";
+    let text = "SELECT id, a, b FROM huge ORDER BY a, b LIMIT 40";
     let got = trimmed(&tx, text, &chosen);
     assert!(
         got.iter().any(|l| l == "in order: the first 1 of 2 keys"),
@@ -903,7 +898,7 @@ fn a_join_that_holds_the_first_keys() {
             && got.iter().any(|l| l == "index users_pkey: all"),
         "{got:#?}"
     );
-    keyed_sorted(&tx, text, "keyed by: o.user_id = u.id");
+    in_order_by_default(&tx, text);
     let (sorted, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
     for (factor, one_row) in [
         (Factor::Measured, false),
@@ -1084,7 +1079,7 @@ fn the_cases_of_the_reviews() {
         counts: Some(crate::sql::plan::Counts::Always),
         ..Choices::default()
     };
-    let text = "SELECT id, a, b FROM big WHERE a > 100 ORDER BY a, b LIMIT 3";
+    let text = "SELECT id, a, b FROM big WHERE a > 100 ORDER BY a, b LIMIT 45";
     let got = trimmed(&tx, text, &counted);
     assert!(!got.iter().any(|l| l.starts_with("in order")), "{got:#?}");
     run(&mut tx, "ANALYZE big").unwrap();
@@ -1150,22 +1145,22 @@ fn a_chain_past_the_first_table() {
             "  sort c.code, o.at",
             "    join",
             "      gives up after: 4 rows of customers AS c, then:",
-            "        scan orders AS o",
-            "          columns: user_id, at",
-            "        hold customers AS c",
+            "        scan customers AS c",
             "          columns: id, code",
-            "          joining: o.user_id = c.id",
+            "        lookup orders AS o",
+            "          index orders_user, for each outer row: user_id = c.id",
+            "          columns: at",
             "      search customers AS c",
             "        index customers_code: all",
             "        ids: index order",
             "        columns: id, code",
-            "        estimate: 1 rows read (guessed), 1 kept, cost 76",
+            "        estimate: 1 rows read (guessed), 1 kept, cost 22",
             "      lookup orders AS o",
             "        index orders_user, for each outer row: user_id = c.id",
             "        ids: index order",
-            "        columns: user_id, at",
-            "        estimate: for 1 outer rows, 10 rows read each (guessed), 10 kept, cost 656",
-            "      estimate: 5 rows, cost 731",
+            "        columns: at",
+            "        estimate: for 1 outer rows, 10 rows read each (guessed), 10 kept, cost 116",
+            "      estimate: 5 rows, cost 137",
             "output: code INTEGER = c.code, at INTEGER = o.at",
         ]
     );
@@ -1322,8 +1317,8 @@ fn a_chain_priced_by_the_tables_length() {
 }
 
 /// The second review's case: a chain's lookup of more rows than a walk of its table would
-/// cost, priced without the cap. `customers` given 10 rows and `orders` 400, ten a
-/// customer by the guess, whose rows by id cost more than a walk of the 400: the chain's
+/// cost, priced without the cap. `customers` given 5 rows and `orders` 60, ten a
+/// customer by the guess, whose rows by id cost more than a walk of the 60: the chain's
 /// ten rows by id at their price (the margin off, the chain the first way), more than the
 /// same read priced sorted (`read_cost`, capped at the table's length).
 #[test]
@@ -1333,12 +1328,12 @@ fn a_chains_lookup_is_not_capped() {
         margin: false,
         ..InOrder::ALL
     };
-    let (lines, _) = chain_at(&tx, [10, 400], forced);
-    let line = chain_line(400.0, 10.0, 1.0);
+    let (lines, _) = chain_at(&tx, [5, 60], forced);
+    let line = chain_line(60.0, 10.0, 1.0);
     assert!(a_link(&lines) && lines.contains(&line), "{lines:#?}");
     let chain: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
-    let search = SEARCH_BY_LENGTH.at(400.0);
-    let sorted = read_cost(Tuning::ALL, 400.0, Some(1.0), 10.0, search);
+    let search = SEARCH_BY_LENGTH.at(60.0);
+    let sorted = read_cost(Tuning::ALL, 60.0, Some(1.0), 10.0, search);
     assert!(sorted < chain, "{sorted} {chain}");
 }
 
@@ -1527,7 +1522,7 @@ fn a_grouping_read_in_its_keys_order() {
             "      columns: a, b",
             "      gives up after: 52 rows, then:",
             "        scan big",
-            "      estimate: 13 rows read (guessed), 3 kept, cost 857",
+            "      estimate: 13 rows read (guessed), 3 kept, cost 155",
             "output: a INTEGER = a, \"count(*)\" INTEGER = count(*), \"sum(b)\" INTEGER = sum(b)",
         ]
     );
@@ -1773,10 +1768,10 @@ fn rule_14_lifted() {
     // the estimates: `q`'s set of 1,000 rows read (`C`), 100 held by the guess (`S`, `L` 6.64),
     // a run a scan of `q` (`R` 1,000). Where `p` is sorted (keys `c`, no index), `K` is its
     // 2,000 rows: 4,000 + 66 + 25 + 2,000 x 0.964 = 6,020, past `W R` at 6 rows (6,000) and
-    // within it at 7. Where `p_a` holds the keys within the budget (2,000 / 64 is 31 rows), `K`
+    // within it at 7. Where `p_a` holds the keys within the budget (2,000 / 10 is 200 rows), `K`
     // is the rows the read in order may read, 4 times the window: at 2 and 4 rows, 4,099 and
-    // 4,107, past 2,000 and 4,000 (gate 2's rule made both); at 5, 4,111 within 5,000; at 40,
-    // past the budget, 6,020 within 40,000. Against `r`: `C` and `R` 5, `S` one row (`L` 0),
+    // 4,107, past 2,000 and 4,000 (gate 2's rule made both); at 5, 4,111 within 5,000; at 200,
+    // past the budget, 6,020 within 200,000. Against `r`: `C` and `R` 5, `S` one row (`L` 0),
     // `K` 2,000: 20 + 0.25 + 600 = 620, past `W R` = 25.
     let items = [
         (item("c", 6), false, false),
@@ -1785,7 +1780,7 @@ fn rule_14_lifted() {
         (item("a", 2), false, true),
         (item("a", 4), false, true),
         (item("a", 5), true, true),
-        (item("a", 40), true, false),
+        (item("a", 200), true, false),
         (distinct, true, true),
         (grouping, false, false),
         (short, false, false),
@@ -1891,7 +1886,7 @@ fn a_chain_of_two_links() {
     }
     let text = "SELECT c.code, o.id, i.n FROM cc c JOIN oo o ON o.user_id = c.id \
                 JOIN ii i ON i.order_id = o.id ORDER BY c.code, o.id, i.n LIMIT 5";
-    keyed_sorted(&tx, text, "keyed by: ");
+    in_order_by_default(&tx, text);
     let lines = trimmed(&tx, text, &unkeyed());
     let links: Vec<&str> = (lines.windows(2))
         .filter(|w| w[1] == "ids: index order")
@@ -2031,7 +2026,7 @@ fn a_chain_passes_over_a_link_that_ends_it() {
     }
     let text = "SELECT c.code, o.at, o.id FROM cc c JOIN oo o ON o.user_id = c.id \
                 ORDER BY c.code, o.at, o.id LIMIT 5";
-    keyed_sorted(&tx, text, "keyed by: o.user_id = c.id");
+    in_order_by_default(&tx, text);
     let lines = trimmed(&tx, text, &unkeyed());
     assert!(
         (lines.windows(2)).any(|w| w[0]
@@ -2077,14 +2072,14 @@ fn unkeyed_kept() -> Choices {
     }
 }
 
-/// Asserts that `text`'s plan with the default choices is loops sorted, a table held and
-/// keyed by a key that `key` begins.
+/// Asserts that `text`'s plan with the default choices is loops read in their keys' order
+/// too, since a row by id is priced at 10 (`docs/chunked-rows-plan.md`, step 5): at 64 a
+/// table held and keyed, the loops sorted, cost less.
 #[track_caller]
-fn keyed_sorted(tx: &Tx<Sim>, text: &str, key: &str) {
+fn in_order_by_default(tx: &Tx<Sim>, text: &str) {
     let lines = trimmed(tx, text, &Choices::default());
     assert!(
-        lines.iter().any(|l| l.starts_with(key))
-            && !lines.iter().any(|l| l.starts_with("gives up")),
+        lines.iter().any(|l| l.starts_with("gives up after: ")),
         "{lines:#?}"
     );
 }

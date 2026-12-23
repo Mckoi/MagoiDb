@@ -5,12 +5,12 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use super::support::{Sim, escapy_bytes, model_err, setup, text, value};
+use super::support::{Sim, check_chunks, chunks, escapy_bytes, model_err, setup, text, value};
 use crate::engine::{RecordKey, Snapshot, Store};
 use crate::model::named;
-use crate::model::tables::store::{Layout, Shape, Stored, large_keys};
+use crate::model::tables::store::{DEFAULT_CHUNK_MAX, Layout, Shape, Stored, large_keys};
 use crate::model::tables::value::{Cell, encode_body, encode_entry};
-use crate::model::tables::{Error, INLINE_MAX, MAX_ROW, Type, Value, large_key, rows_key};
+use crate::model::tables::{Error, INLINE_MAX, MAX_ROW, Type, Value, chunk_key, large_key};
 use crate::test_support::Rng;
 
 const TABLE: u32 = 1;
@@ -68,6 +68,7 @@ fn check<S: Snapshot<Store = Store<Sim>>>(s: &S, model: &Rows) -> usize {
     large.sort();
     assert_eq!(large_keys(s, TABLE), large);
     let count = large.len();
+    check_chunks(s, TABLE, DEFAULT_CHUNK_MAX);
     // Missing rows: below, between and above.
     for row in [0, 2, 1000, u64::MAX] {
         if !model.contains_key(&row) {
@@ -227,7 +228,7 @@ fn a_row_too_long_with_every_value_large_is_refused_and_changes_nothing() {
         matches!(err, Error::RowTooLong { len, limit: MAX_ROW } if len == 10 + 5 + 2 + 16 + 120 * 10 + 1),
         "{err:?}"
     );
-    assert_eq!(tx.len(rows_key(TABLE)).unwrap(), 0);
+    assert_eq!(chunks(&tx, TABLE), []);
     assert_eq!(large_keys(&tx, TABLE), Vec::<RecordKey>::new());
     // Small integers fit.
     let small: Vec<Cell> = (0..121)
@@ -266,7 +267,7 @@ fn wrong_values_are_refused_before_any_edit() {
             expected: 7
         }
     ));
-    assert_eq!(tx.len(rows_key(TABLE)).unwrap(), 0);
+    assert_eq!(chunks(&tx, TABLE), []);
     assert_eq!(large_keys(&tx, TABLE), Vec::<RecordKey>::new());
 }
 
@@ -317,7 +318,7 @@ fn large_values_kept_replaced_and_removed() {
     assert_eq!(tx.len(key).unwrap(), 0);
     assert_eq!(pair.get(&tx, 1).unwrap().unwrap().version, 4);
 
-    // Removing a row removes its large values; the last row leaves no rows record.
+    // Removing a row removes its large values; the last row leaves no chunk.
     let cells = [Cell::Value(Value::Null), Cell::Value(Value::text(&long))];
     pair.put(&mut tx, 2, 1, &cells, None).unwrap();
     let (stored, touched) = pair.remove(&mut tx, 2).unwrap().unwrap();
@@ -328,28 +329,39 @@ fn large_values_kept_replaced_and_removed() {
     let (stored, touched) = pair.remove(&mut tx, 1).unwrap().unwrap();
     assert_eq!((stored.version, touched), (4, vec![]));
     assert_eq!(stored.cells[1], Cell::Value(Value::text("short")));
-    assert_eq!(tx.len(rows_key(TABLE)).unwrap(), 0);
+    assert_eq!(chunks(&tx, TABLE), []);
     let head = tx.commit().unwrap();
-    assert_eq!(
-        db.view_at(head.index)
-            .unwrap()
-            .len(rows_key(TABLE))
-            .unwrap(),
-        0
-    );
+    assert_eq!(chunks(&db.view_at(head.index).unwrap(), TABLE), []);
 }
 
 #[test]
-fn a_rows_record_that_does_not_read_is_malformed() {
+fn a_chunk_that_does_not_read_is_malformed() {
     let (_c, _magoi, db) = setup("tables_store_malformed");
     let mut tx = named::begin(&db).unwrap();
     let shape = shape();
-    // An entry shorter than a row id, then one whose body is not a row.
-    tx.put(rows_key(TABLE), &[1, 2, 0xFF]).unwrap();
-    assert!(matches!(model_err(shape.get(&tx, 1)), Error::Stored(_)));
+    // An entry shorter than a row id, then one whose body is not a row, then one with no
+    // end: each an error at the key of the chunk it is in, and of no other.
+    let (first, last) = (chunk_key(TABLE, 5), chunk_key(TABLE, u64::MAX));
+    let cells: Vec<Cell> = COLUMNS.iter().map(|_| Cell::Value(Value::Null)).collect();
+    shape.put(&mut tx, 9, 1, &cells, None).unwrap();
+    let at = |err: Error, chunk: RecordKey| match err {
+        Error::Malformed { key, .. } => assert_eq!(key, chunk),
+        err => panic!("{err:?}"),
+    };
+    tx.put(first, &[1, 2, 0xFF]).unwrap();
+    at(model_err(shape.get(&tx, 1)), first);
+    assert!(shape.get(&tx, 9).unwrap().is_some());
+    tx.put(first, &encode_entry(1, &[0, 0, 0, 1])).unwrap();
+    at(model_err(shape.get(&tx, 1)), first);
+    at(model_err(shape.put(&mut tx, 2, 1, &cells, None)), first);
+    let whole = tx.get(last).unwrap();
+    tx.put(first, &[]).unwrap();
+    tx.put(last, &whole[..whole.len() - 1]).unwrap();
+    at(model_err(shape.get(&tx, 9)), last);
+    assert!(matches!(shape.scan(&tx, 0), Err(err) if Error::of(&err).is_some()));
     let mut entry = encode_entry(1, &[0, 0, 0, 1]);
     entry.push(0xFF);
-    tx.put(rows_key(TABLE), &entry).unwrap();
+    tx.put(last, &entry).unwrap();
     assert!(matches!(
         model_err(shape.get(&tx, 1)),
         Error::Malformed { .. }
@@ -363,7 +375,7 @@ fn a_rows_record_that_does_not_read_is_malformed() {
     let body = encode_body(1, &[Cell::Large], &[Type::Text], &[3]).unwrap();
     let mut entry = encode_entry(1, &body);
     entry.push(0xFF);
-    tx.put(rows_key(TABLE), &entry).unwrap();
+    tx.put(last, &entry).unwrap();
     assert!(matches!(
         model_err(one.values(&tx, 1)),
         Error::Malformed { .. }

@@ -8,15 +8,18 @@ use std::io::Read;
 
 use std::sync::Arc;
 
-use super::support::{Sim, conflict, model_err, serialization, setup_counting};
+use super::support::{
+    Sim, check_chunks, chunks, conflict, model_err, serialization, setup_counting,
+};
 use crate::block_store::ClusterBlockStore;
 use crate::engine::{self, CommitRejection, Engine, Head, RecordKey};
 use crate::model::named;
 use crate::model::tables::merge::Paths;
 use crate::model::tables::merge::Tables;
+use crate::model::tables::store::DEFAULT_CHUNK_MAX;
 use crate::model::tables::{
     self, Collations, Column, Db, Error, Index, Rejection, Table, TableDef, Type, Value, index_key,
-    large_key, rows_key, worth_another_attempt,
+    large_key, worth_another_attempt,
 };
 use crate::partition::Registry;
 use crate::test_support::{
@@ -315,19 +318,23 @@ fn swaps_of_unique_keys_merge_beside_another_change_to_the_table() {
     }
 }
 
-/// The records of table `t` at `head`: its rows record, each index and each large
-/// value's record, with the keys made relative to the table.
+/// The records of table `t` at `head`: its rows as one, each index and each large
+/// value's record, with the keys made relative to the table. The two paths may cut the rows
+/// into chunks differently, so the chunks are checked and put together.
 fn records(db: &Db<Sim>, head: Head, t: &Table) -> Vec<(u128, Vec<u8>)> {
     let raw = db.partition().view_at(head.index).unwrap();
-    let mut keys: Vec<RecordKey> =
-        vec![rows_key(t.id()), index_key(t.id(), 1), index_key(t.id(), 2)];
+    check_chunks(&raw, t.id(), DEFAULT_CHUNK_MAX);
+    let rows: Vec<u8> = chunks(&raw, t.id())
+        .into_iter()
+        .flat_map(|(_, bytes)| bytes)
+        .collect();
+    let mut keys: Vec<RecordKey> = vec![index_key(t.id(), 1), index_key(t.id(), 2)];
     keys.extend(
         raw.keys(large_key(t.id(), 0, 0)..=large_key(t.id(), u16::MAX, u64::MAX))
             .map(Result::unwrap),
     );
-    keys.into_iter()
-        .map(|k| (k.as_u128() & ((1 << 96) - 1), raw.get(k).unwrap()))
-        .collect()
+    let others = (keys.into_iter()).map(|k| (k.as_u128() & ((1 << 96) - 1), raw.get(k).unwrap()));
+    std::iter::once((2 << 88, rows)).chain(others).collect()
 }
 
 /// The same commits on two clusters: one whose merge takes a table the head left alone

@@ -26,7 +26,7 @@ test several-indexes {
     @rows {
         13, 48
     }
-    SELECT count(*), sum(z) FROM m WHERE x = 5 AND y < 55;
+    SELECT count(*), sum(z) FROM m WHERE x = 2 AND y < 25;
     @rows {
         5, 10
     }

@@ -114,36 +114,50 @@ fn counted(tx: &Tx<Sim>, text: &str, choices: &Choices) -> (u64, String) {
 }
 
 /// Section 5's table by hand: a search its prefix settles 11 at 1,000 rows; one among the
-/// rows of one value (the guess, 10: 4 probes) and one at every step (10 probes) each 28 a
+/// rows of one value (the guess, 10: 4 probes) and one at every step (10 probes) each 9 a
 /// probe more; a count of a point 0.8 of the search and one search's probes, of a range of
 /// two bounded ends two searches' probes, of one open at one end one's; and `SEARCH` where
 /// the section is off.
 #[test]
 fn a_search_and_a_count_by_hand() {
+    // The prices at every length measured.
+    for (n, search, probe) in [
+        (1_000.0, 11.0, 9.0),
+        (3_000.0, 17.0, 11.0),
+        (10_000.0, 24.0, 12.0),
+        (30_000.0, 38.0, 13.0),
+        (100_000.0, 75.0, 19.0),
+        (300_000.0, 130.0, 40.0),
+        (1_000_000.0, 130.0, 200.0),
+        (3_000_000.0, 750.0, 300.0),
+    ] {
+        let at = (SEARCH_BY_LENGTH.at(n), PROBE.at(n));
+        assert_eq!(at, (search, probe), "{n}");
+    }
     let n = 1_000.0;
-    assert_eq!((SEARCH_BY_LENGTH.at(n), PROBE.at(n)), (11.0, 28.0));
+    assert_eq!((SEARCH_BY_LENGTH.at(n), PROBE.at(n)), (11.0, 9.0));
     let none = Some((SearchReads::None, 10.0));
     let among = Some((SearchReads::AmongOneValue, 10.0));
     let every = Some((SearchReads::Every, 10.0));
     assert_eq!(choose::search(Tuning::ALL, none, n), 11.0);
-    assert_eq!(choose::search(Tuning::ALL, among, n), 11.0 + 4.0 * 28.0);
-    assert_eq!(choose::search(Tuning::ALL, every, n), 11.0 + 10.0 * 28.0);
+    assert_eq!(choose::search(Tuning::ALL, among, n), 11.0 + 4.0 * 9.0);
+    assert_eq!(choose::search(Tuning::ALL, every, n), 11.0 + 10.0 * 9.0);
     assert_eq!(choose::search(Tuning::ALL, None, n), 11.0);
     // The rows a value analysed: 1,000 of them, 10 probes.
     let analysed = Some((SearchReads::AmongOneValue, 1_000.0));
-    assert_eq!(choose::search(Tuning::ALL, analysed, n), 11.0 + 10.0 * 28.0);
+    assert_eq!(choose::search(Tuning::ALL, analysed, n), 11.0 + 10.0 * 9.0);
     for searched in [none, among, every, None] {
         assert_eq!(choose::search(Tuning::NONE, searched, n), SEARCH);
     }
     let point = 0.8 * 11.0;
     assert_eq!(choose::count(none, n, 1.0, 1.0), point);
-    assert_eq!(choose::count(every, n, 1.0, 1.0), point + 10.0 * 28.0);
-    assert_eq!(choose::count(every, n, 1.0, 2.0), point + 20.0 * 28.0);
+    assert_eq!(choose::count(every, n, 1.0, 1.0), point + 10.0 * 9.0);
+    assert_eq!(choose::count(every, n, 1.0, 2.0), point + 20.0 * 9.0);
     // Open at one end, and a range open at both, which searches nothing.
-    assert_eq!(choose::count(every, n, 1.0, 1.0), point + 10.0 * 28.0);
+    assert_eq!(choose::count(every, n, 1.0, 1.0), point + 10.0 * 9.0);
     assert_eq!(choose::count(every, n, 1.0, 0.0), point);
     // Two points: twice.
-    assert_eq!(choose::count(among, n, 2.0, 2.0), 2.0 * point + 8.0 * 28.0);
+    assert_eq!(choose::count(among, n, 2.0, 2.0), 2.0 * point + 8.0 * 9.0);
     assert_eq!(COUNT_TIMES, 4.0);
     // A value's rows no more than the table's: a search among them never takes more
     // probes than one at every step, the guess on a table shorter than it (4 rows: 2
@@ -188,10 +202,10 @@ fn unique_keys_by_the_length() {
 /// Which candidates are counted (`COUNT_TIMES` times a count's price within the table's
 /// length), and gate 1's check: `ta`'s two INTEGER candidates counted from 100 rows (four
 /// times 8.8 is 35) but not at 30, its pick then `q`'s by cost; `tb`'s count of `s` (a TEXT
-/// index without prefixes, 8.8 and 10 probes of 28, 289) not within 1,000 rows four times,
+/// index without prefixes, 8.8 and 7 probes of 9, 72) not within 100 rows four times,
 /// so that the table is picked by the rule and nothing counted (the rule's candidate's
 /// count would weigh nothing), but under `EXPLAIN ESTIMATE`, whose estimate takes the
-/// rule's candidate's count; and within 3,000 (14 and 12 probes of 40, 494), every
+/// rule's candidate's count; and within 1,000 (8.8 and 10 probes of 9, 99) and 3,000, every
 /// candidate counted and `s` picked by cost.
 #[test]
 fn which_candidates_are_counted_by_price() {
@@ -216,12 +230,12 @@ fn which_candidates_are_counted_by_price() {
     assert_eq!(counted(&tx, &tb(100), &chosen), (0, "tb100_p".to_string()));
     assert_eq!(
         counted(&tx, &tb(1_000), &chosen),
-        (0, "tb1000_p".to_string())
+        (3, "tb1000_s".to_string())
     );
-    let estimated = format!("EXPLAIN ESTIMATE {}", tb(1_000));
+    let estimated = format!("EXPLAIN ESTIMATE {}", tb(100));
     assert_eq!(
         counted(&tx, &estimated, &chosen),
-        (1, "tb1000_p".to_string())
+        (1, "tb100_p".to_string())
     );
     assert_eq!(
         counted(&tx, &tb(3_000), &chosen),
@@ -237,16 +251,17 @@ fn which_candidates_are_counted_by_price() {
     assert_eq!(counted(&tx, &tb(1_000), &off), (3, "tb1000_s".to_string()));
 }
 
-/// A candidate past `COUNTED_RANGES` (`x IN` 9 values) beside one counted (`v = 3`): on
+/// A candidate past `COUNTED_RANGES` (`x IN` 11 values) beside one counted (`v = 3`): on
 /// `wide` (1,000 rows) its guess is a number of its own, one of its ranges' counts being
 /// within the length four times, so the table is picked by cost, `v`'s 100 rows against
-/// the guessed 900 of `x`; on `ten` (10 rows) four times a count of 8.8 is past the length,
+/// the guessed 110 of `x`; on `ten` (10 rows) four times a count of 8.8 is past the length,
 /// nothing is counted, and the rule picks `x`, the first of the two.
 #[test]
 fn candidates_past_counted_ranges() {
     let (_c, _magoi, tx) = tables("sql_searches_ranges");
-    let text =
-        |t: &str| format!("SELECT id FROM {t} WHERE x IN (0, 1, 2, 3, 4, 5, 6, 7, 8) AND v = 3");
+    let text = |t: &str| {
+        format!("SELECT id FROM {t} WHERE x IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10) AND v = 3")
+    };
     let chosen = Choices::default();
     assert_eq!(
         counted(&tx, &text("wide"), &chosen),
@@ -258,19 +273,20 @@ fn candidates_past_counted_ranges() {
     );
 }
 
-/// A lookup through a TEXT index without prefixes: each costs a search of every step, 11
-/// and 10 probes of 28, and its 10 rows (a tenth of the length a value, guessed) at random,
-/// 64 each, 931 an outer row; holding `tb1000` costs its read, 1,000, and 0.3 for each of
-/// its rows tried against each outer row. So one outer row looks it up (931 against 1,300)
-/// and two hold it (1,862 against 1,600); with the section off a search is 100, 740 an
-/// outer row, and two look it up (1,480 against 1,600).
+/// A lookup through a TEXT index without prefixes, for one outer row: it costs a search of
+/// every step, 11 and 8 probes of 9 at 130 rows and 7 at 100, and its 10 rows (guessed), 10
+/// each: 183 and 174. Holding the table costs its read, 0.3 for each of its rows tried and
+/// `HOLD`, 0.25, for each held. So 130 rows are looked up (183 against 202) and 100 held (174
+/// against 155), which a search its prefix settles, 111, would look up; with the sections off
+/// a lookup costs 200, nothing is paid to hold, and both are held.
 #[test]
 fn a_lookup_through_a_text_index_against_holding() {
     let (_c, _magoi, tx) = tables("sql_searches_lookup");
-    let read_of = |n: u64, tuning: Tuning| {
-        let text = format!("SELECT o{n}.id, tb1000.id FROM o{n} JOIN tb1000 ON tb1000.s = o{n}.s");
+    let read_of = |length: u64, tuning: Tuning| {
+        let text = "SELECT o1.id, tb1000.id FROM o1 JOIN tb1000 ON tb1000.s = o1.s";
         let choices = Choices {
             order: LoopOrder::Given(vec![0, 1]),
+            lengths: Some(vec![1, length]),
             tuning: Some(tuning),
             ..Choices::default()
         };
@@ -281,10 +297,10 @@ fn a_lookup_through_a_text_index_against_holding() {
             .to_string();
         step.split(' ').next().unwrap().to_string()
     };
-    assert_eq!(read_of(1, Tuning::ALL), "lookup");
-    assert_eq!(read_of(2, Tuning::ALL), "hold");
-    assert_eq!(read_of(1, Tuning::NONE), "lookup");
-    assert_eq!(read_of(2, Tuning::NONE), "lookup");
+    assert_eq!(read_of(130, Tuning::ALL), "lookup");
+    assert_eq!(read_of(100, Tuning::ALL), "hold");
+    assert_eq!(read_of(130, Tuning::NONE), "hold");
+    assert_eq!(read_of(100, Tuning::NONE), "hold");
 }
 
 /// A made read of one table is planned reading no length of its table (one length read,

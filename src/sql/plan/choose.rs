@@ -83,14 +83,17 @@ impl ByLength {
 }
 
 /// What a row read by its id costs among ids read in id order, in rows walked, by the
-/// table's length (`docs/sql-heuristics-plan.md`, section 4): where reading ids spread
-/// evenly one by one crossed one walk of the table on the laptop server, fresh, 1 in 58 at
-/// 100,000 rows, 66 at 300,000, about 90 at 1,000,000 and 107 at 3,000,000 (its step 2);
-/// 64 up to 300,000 rows, so that no short table's number moved, by the user's decision at
-/// its gate 1, 30 November 2026. The executor's factor ([`factor`]) and the estimate's
-/// ([`by_id`]) both.
+/// table's length (`docs/sql-heuristics-plan.md`, section 4), with the rows in chunks
+/// (`docs/chunked-rows-plan.md`, step 5): 10 up to 300,000 rows, where reading ids spread
+/// evenly one by one crossed one walk of the table on the laptop server at 1 in 9 to 11,
+/// however far apart the ids. It crossed at 1 in 10 to 12 at 1,000,000 and 3,000,000 too,
+/// but ids far apart, or in an index's order, miss the block cache there and cost 125 to
+/// 320 each: 25 and 30 are between the two, by the user's decision at that step's gate, 23
+/// December 2026, 25 so that a read in an index's order is not taken where its rows lie
+/// shuffled and a sort is three times as fast. The executor's factor ([`factor`]) and the
+/// estimate's ([`by_id`]) both.
 pub(in crate::sql) const BY_LENGTH: ByLength =
-    ByLength(&[(300_000.0, 64.0), (1_000_000.0, 90.0), (3_000_000.0, 107.0)]);
+    ByLength(&[(300_000.0, 10.0), (1_000_000.0, 25.0), (3_000_000.0, 30.0)]);
 
 /// What a row read by its id costs among ids read in id order, in a table of `length`
 /// rows, with `tuning`: [`BY_LENGTH`]'s price, rounded as the executor's [`factor`] is, so
@@ -123,17 +126,19 @@ pub(in crate::sql) const SEARCH_BY_LENGTH: ByLength = ByLength(&[
 /// What a probe costs, in rows walked, by the table's length: a comparison of a search
 /// that reads the slot's row (section 5), measured as a search's time past its prefix's
 /// over its probes, for a TEXT index without prefixes and an index whose first column
-/// repeats: 28 at 1,000 rows, 40 at 3,000, 50 at 10,000, 70 at 30,000, 115 at 100,000, 140
-/// at 300,000, 800 at 1,000,000 and 1,700 at 3,000,000; set at gate 1.
+/// repeats. With the rows in chunks (`docs/chunked-rows-plan.md`, step 5): 9 at 1,000 rows,
+/// 11 at 3,000, 12 to 15 at 10,000 and 30,000, 18 to 20 at 100,000, 26 and 83 at 300,000
+/// (the two indexes), 180 to 250 at 1,000,000 and 250 to 375 at 3,000,000; set at these by
+/// the user's decision at that step's gate, 23 December 2026.
 pub(in crate::sql) const PROBE: ByLength = ByLength(&[
-    (1_000.0, 28.0),
-    (3_000.0, 40.0),
-    (10_000.0, 50.0),
-    (30_000.0, 70.0),
-    (100_000.0, 115.0),
-    (300_000.0, 140.0),
-    (1_000_000.0, 800.0),
-    (3_000_000.0, 1_700.0),
+    (1_000.0, 9.0),
+    (3_000.0, 11.0),
+    (10_000.0, 12.0),
+    (30_000.0, 13.0),
+    (100_000.0, 19.0),
+    (300_000.0, 40.0),
+    (1_000_000.0, 200.0),
+    (3_000_000.0, 300.0),
 ]);
 
 /// What a count of a range costs against a search of it, past its probes (section 5): a
@@ -319,8 +324,10 @@ pub(in crate::sql) const MERGED_INDEXES: usize = 4;
 
 /// The most a part added to an `AND`'s merged read may cost, a share of the cost of the best
 /// read of one index it is added to (`docs/sql-new-reads-plan.md`, section 11): what a wrong
-/// guess that the columns go apart can lose. To start, a quarter, not measured.
-pub(in crate::sql) const MET_SHARE: f64 = 0.25;
+/// guess that the columns go apart can lose. A half, by the user's decision, 23 December
+/// 2026 (`docs/chunked-rows-plan.md`, step 5): at the quarter it started at, the lower price
+/// of a row by id left out an index that made a read of 1,000,000 rows 46 times as fast.
+pub(in crate::sql) const MET_SHARE: f64 = 0.5;
 
 /// What one lookup answered from the rows kept for its values costs, in rows walked
 /// (`docs/sql-new-reads-plan.md`, section 6): to start, not measured.
@@ -350,7 +357,7 @@ pub(in crate::sql) const BATCH_FIRST: usize = 16;
 /// batch 1.70 to 1.73 times the fastest, 4,096 1.00 to 1.09; forced at 300,000 and 3,000,000
 /// rows 4,096 beat 1,024 by 15 to 25%. 16,384 ran the same batches there (10,000 outer rows
 /// doubling from 16: 8,176, then 1,824), and 4,096 stays under a batch's ids read by id rather
-/// than a walk at 300,000 rows (`length / factor`, 4,687).
+/// than a walk at 300,000 rows (`length / factor`, 30,000 at the factor of 10 set since).
 pub(in crate::sql) const BATCH_ROWS: usize = 4_096;
 
 /// The most rows a value of a lookup's pointed columns, by the statistics, for it to be read a

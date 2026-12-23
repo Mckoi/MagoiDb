@@ -165,12 +165,12 @@ setup analysed {
 
 @setup analysed
 test each-aggregate-and-an-exists-analysed {
-    EXPLAIN SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 59 AND id < 62;
+    EXPLAIN SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 48;
     @columns plan TEXT
     @rows ordered {
         'join'
         '  search c'
-        '    index c_pkey: id > 59 AND id < 62'
+        '    index c_pkey: id > 48'
         '    ids: sorted'
         '    rows: id from the index'
         '  fill with NULLs'
@@ -179,7 +179,7 @@ test each-aggregate-and-an-exists-analysed {
         '        group by user_id'
         '          aggregates: avg(at)'
         '          search o'
-        '            index o_user: user_id > 59 AND user_id < 62'
+        '            index o_user: user_id > 48'
         '            ids: sorted'
         '            columns: user_id, at'
         '        output: user_id INTEGER = user_id, avg REAL = avg(at)'
@@ -191,7 +191,7 @@ test each-aggregate-and-an-exists-analysed {
         '        group by user_id'
         '          aggregates: sum(r)'
         '          search o'
-        '            index o_user: user_id > 59 AND user_id < 62'
+        '            index o_user: user_id > 48'
         '            ids: sorted'
         '            columns: user_id, r'
         '        output: user_id INTEGER = user_id, sum REAL = sum(r)'
@@ -204,7 +204,7 @@ test each-aggregate-and-an-exists-analysed {
         '          aggregates: min(at)'
         '          shows: the row of min(at)'
         '          search o'
-        '            index o_user: user_id > 59 AND user_id < 62'
+        '            index o_user: user_id > 48'
         '            ids: sorted'
         '            columns: user_id, at'
         '        output: user_id INTEGER = user_id, min INTEGER = min(at)'
@@ -216,7 +216,7 @@ test each-aggregate-and-an-exists-analysed {
         '        group by user_id'
         '          aggregates: count(DISTINCT r)'
         '          search o'
-        '            index o_user: user_id > 59 AND user_id < 62'
+        '            index o_user: user_id > 48'
         '            ids: sorted'
         '            columns: user_id, r'
         '        output: user_id INTEGER = user_id, count INTEGER = count(DISTINCT r)'

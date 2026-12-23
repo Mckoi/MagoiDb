@@ -5,8 +5,8 @@ use crate::engine::RecordKey;
 use crate::model::is_system_key;
 use crate::model::tables::store::{Layout, Shape};
 use crate::model::tables::{
-    CATALOG, LOG, STAMP, TABLE_IDS, Type, index_key, kind, large_key, rows_key, schema_key,
-    sequence_key, table_keys,
+    CATALOG, LOG, STAMP, TABLE_IDS, Type, chunk_key, index_key, kind, large_key, rows_keys,
+    schema_key, sequence_key, table_keys,
 };
 
 #[test]
@@ -15,7 +15,12 @@ fn keys_are_laid_out_as_the_plan_says() {
     let top = u128::from(t) << 96;
     assert_eq!(schema_key(t), RecordKey::from_u128(top));
     assert_eq!(sequence_key(t).as_u128(), top | 1 << 88);
-    assert_eq!(rows_key(t).as_u128(), top | 2 << 88);
+    assert_eq!(chunk_key(t, 71).as_u128(), top | 2 << 88 | 71);
+    assert_eq!(rows_keys(t), chunk_key(t, 0)..=chunk_key(t, u64::MAX));
+    assert_eq!(
+        rows_keys(t).end().as_u128(),
+        top | 2 << 88 | u128::from(u64::MAX)
+    );
     assert_eq!(index_key(t, 0x0506).as_u128(), top | 3 << 88 | 0x0506 << 64);
     assert_eq!(
         large_key(t, 0xFFFF, u64::MAX).as_u128(),
@@ -40,7 +45,8 @@ fn a_tables_keys_are_one_range_and_system_keys_lie_outside_every_table() {
         for key in [
             schema_key(t),
             sequence_key(t),
-            rows_key(t),
+            chunk_key(t, 0),
+            chunk_key(t, u64::MAX),
             index_key(t, u16::MAX),
             large_key(t, u16::MAX, u64::MAX),
         ] {

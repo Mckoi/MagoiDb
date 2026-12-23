@@ -7,7 +7,7 @@
 //! without it; the rule's ordered read, no weighing, as before; factors 0 and `u64::MAX`
 //! with a fallback; a fallback whose filter holds a subquery, finished, costed and written;
 //! an `UPDATE` and a `DELETE` with keys and a `LIMIT`; and the text whole. The costs are
-//! worked out from the prices: a search of an INTEGER key 11 at 1,000 rows, a row by id 64.
+//! worked out from the prices: a search of an INTEGER key 11 at 1,000 rows, a row by id 10.
 
 use super::support::{Sim, check_text, plan_with, query, run, setup_tables};
 use crate::model::tables::{Tx, Value};
@@ -111,11 +111,11 @@ fn ids(rows: &[Vec<Value>]) -> Vec<i64> {
 }
 
 /// The far end: `z = 1` keeps 600 of 1,000 rows, so `c_w` read whole in its order is
-/// expected to read 2 / 0.6, 3.3 rows by id, 11 + 213, within the budget of 15.6 and, at
-/// four times those rows, 13.3, 11 + 853, within the margin of `c_z` sorted, 11 + 1,000:
+/// expected to read 2 / 0.6, 3.3 rows by id, 11 + 33, within the budget of 100 and, at
+/// four times those rows, 13.3, 11 + 133, within the margin of `c_z` sorted, 11 + 1,000:
 /// taken, giving up after 14 rows onto `c_z` sorted. Its kept rows lie past 400, so it
-/// gives up: 14 rows by id, then `c_z`'s 600 ids walked; before the section, 15 by id
-/// (`n / 64`) and then the scan, 1,000 walked. At 0 it never gives up (402 by id); at
+/// gives up: 14 rows by id, then `c_z`'s 600 ids walked; before the section, 99 by id
+/// (`n / 10`) and then the scan, 1,000 walked. At 0 it never gives up (402 by id); at
 /// `u64::MAX` it goes straight to the fallback. The rows are the same each way.
 #[test]
 fn the_far_end_gives_up_onto_the_cheapest_read_sorted() {
@@ -164,7 +164,7 @@ fn the_far_end_gives_up_onto_the_cheapest_read_sorted() {
         ("c_w".to_string(), Ids::InIndexOrder, None)
     );
     for (factor, read) in [
-        (Factor::Measured, (15, 1_000)),
+        (Factor::Measured, (99, 1_000)),
         (Factor::Fixed(u64::MAX), (0, 1_000)),
     ] {
         let (rows, got) = rows_read(&mut tx, text, &off, factor);
@@ -177,19 +177,19 @@ fn the_far_end_gives_up_onto_the_cheapest_read_sorted() {
     assert_eq!((rows, got), (want, (601, 0)));
 }
 
-/// The margin either side: `LIMIT 3` is expected to read 5 rows, within the budget (320
-/// by id), 11 + 320, less than `c_z` sorted, but at four times those rows 11 + 1,280, past
-/// it: sorted, which the rule without the margin read in its order. On `p`, one candidate,
-/// `p_zw`, holds `w` under `z = 1`: `LIMIT 3` reads 3 of its 600 rows in its order, 12 at
-/// four times, 11 + 768, within its own read sorted, 11 + 1,000, and falls back onto itself;
-/// `LIMIT 5`, 11 + 1,280, is turned away and read sorted, though it holds the order. Each
-/// slot read is priced (`docs/sql-new-reads-plan.md`, section 2): the read sorted pays its
-/// 600, 60, so `LIMIT 4`, 11 + 1,024 and 16 slots, is within it since step 1 of that plan.
+/// The margin either side: `LIMIT 18` is expected to read 30 rows, within the budget of 100,
+/// 11 + 300, less than `c_z` sorted, but at four times those rows 11 + 1,200, past it:
+/// sorted, which the rule without the margin read in its order. On `p`, one candidate,
+/// `p_zw`, holds `w` under `z = 1`: `LIMIT 25` reads 25 of its 600 rows in its order, 100 at
+/// four times, 11 + 1,000, within its own read sorted, 11 + 1,000, and falls back onto
+/// itself; `LIMIT 27`, 11 + 1,080, is turned away and read sorted, though it holds the order.
+/// Each slot read is priced (`docs/sql-new-reads-plan.md`, section 2): the read sorted pays
+/// its 600, 60, so `LIMIT 26`, 11 + 1,040 and 104 slots, is within it.
 #[test]
 fn the_margin() {
     let (_c, _magoi, mut tx) = tables("sql_ordered_margin");
     let chosen = Choices::default();
-    let text = "SELECT id FROM c WHERE z = 1 ORDER BY w LIMIT 3";
+    let text = "SELECT id FROM c WHERE z = 1 ORDER BY w LIMIT 18";
     assert_eq!(
         read_of(&tx, text, &chosen),
         ("c_z".to_string(), Ids::Sorted, None)
@@ -198,25 +198,25 @@ fn the_margin() {
         read_of(&tx, text, &unmargined()),
         ("c_w".to_string(), Ids::InIndexOrder, None)
     );
-    let within = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 3";
+    let within = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 25";
     assert_eq!(
         read_of(&tx, within, &chosen),
         (
             "p_zw".to_string(),
             Ids::InIndexOrder,
-            Some(("p_zw".to_string(), 12))
+            Some(("p_zw".to_string(), 100))
         )
     );
-    let four = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 4";
+    let slots = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 26";
     assert_eq!(
-        read_of(&tx, four, &chosen),
+        read_of(&tx, slots, &chosen),
         (
             "p_zw".to_string(),
             Ids::InIndexOrder,
-            Some(("p_zw".to_string(), 16))
+            Some(("p_zw".to_string(), 104))
         )
     );
-    let past = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 5";
+    let past = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 27";
     assert_eq!(
         read_of(&tx, past, &chosen),
         ("p_zw".to_string(), Ids::Sorted, None)
@@ -239,29 +239,29 @@ fn the_margin() {
 
 /// A filter that runs a correlated subquery for each row it tests: `c_z` sorted runs it for
 /// each of its 600 rows, `c_w` in its order for each row it reads, so the margin takes the
-/// ordered read where rows by id alone would not (`LIMIT 3`, the subquery's conjunct
-/// guessed to keep 3 rows in 10: 10 rows expected, 40 at four times, 11 + 2,560 and their
-/// runs, against 1,011 and 600 runs). Its budget is the lesser of its two: four times 10 is
-/// 40, past `n / 64`, 15.6, so it gives up after 15 rows by id. The fallback's filter holds
+/// ordered read where rows by id alone would not (`LIMIT 9`, the subquery's conjunct
+/// guessed to keep 3 rows in 10: 30 rows expected, 120 at four times, 11 + 1,200 and their
+/// runs, against 1,011 and 600 runs). Its budget is the lesser of its two: four times 30 is
+/// 120, past `n / 10`, 100, so it gives up after 99 rows by id. The fallback's filter holds
 /// the subquery: finished, costed and written, and read at `u64::MAX`.
 #[test]
 fn a_filters_runs_and_the_lesser_budget() {
     let (_c, _magoi, mut tx) = tables("sql_ordered_runs");
     let chosen = Choices::default();
     let text = "SELECT id FROM c WHERE z = 1 AND (SELECT count(*) FROM d WHERE d.k = c.id) > 0 \
-                ORDER BY w LIMIT 3";
+                ORDER BY w LIMIT 9";
     assert_eq!(
         read_of(&tx, text, &chosen),
         (
             "c_w".to_string(),
             Ids::InIndexOrder,
-            Some(("c_z".to_string(), 40))
+            Some(("c_z".to_string(), 120))
         )
     );
     let plan = plan_with(&tx, &format!("EXPLAIN {text}"), &chosen);
     let lines: Vec<String> = plan.to_string().lines().map(str::to_string).collect();
     let at = (lines.iter())
-        .position(|l| l.trim() == "gives up after: 40 rows, then:")
+        .position(|l| l.trim() == "gives up after: 120 rows, then:")
         .expect("a fallback");
     assert_eq!(lines[at + 1].trim(), "index c_z: z = 1");
     assert_eq!(lines[at + 2].trim(), "ids: sorted");
@@ -270,18 +270,14 @@ fn a_filters_runs_and_the_lesser_budget() {
         "filter: (subquery 0) > 0",
         "{lines:#?}"
     );
-    let want = vec![
-        vec![Value::Integer(401)],
-        vec![Value::Integer(402)],
-        vec![Value::Integer(403)],
-    ];
-    // Rows by id: at the length's factor 15 of `c`, then the fallback's 600 walked, each
+    let want: Vec<Vec<Value>> = (401..=409).map(|id| vec![Value::Integer(id)]).collect();
+    // Rows by id: at the length's factor 99 of `c`, then the fallback's 600 walked, each
     // running the subquery, an entry of `d`'s index read alone (`docs/sql-new-reads-plan.md`,
-    // section 14), no row; at 0, 403 of `c` and the 3 runs of the rows with `z = 1`; at
+    // section 14), no row; at 0, 409 of `c` and the 9 runs of the rows with `z = 1`; at
     // `u64::MAX` none of `c`, and the fallback's 600 runs.
     for (factor, by_id, entries) in [
-        (Factor::Measured, 15, 600),
-        (Factor::Fixed(0), 403, 3),
+        (Factor::Measured, 99, 600),
+        (Factor::Fixed(0), 409, 9),
         (Factor::Fixed(u64::MAX), 0, 600),
     ] {
         note::entries();
@@ -321,14 +317,14 @@ fn the_rules_ordered_read_as_before() {
 
 /// The fallback's filter and the margin's searches, on `s`, given 100,000 rows and its
 /// statistics (2 values of `z` and of `t`, 13 of `x`), its ranges counted: `x = 0`, 76 rows,
-/// read sorted costs 75 + 76 by id, 4,939, the cheapest; `s_zw` read in its order under `z =
-/// 1` is expected to read 15.8 rows, 75 + 1,011, its margin at four times them 75 + 4,042,
+/// read sorted costs 75 + 76 by id, 835, the cheapest; `s_zw` read in its order under `z =
+/// 1` is expected to read 15.8 rows, 75 + 158, its margin at four times them 75 + 632,
 /// within it: taken, giving up after 64 rows onto `s_x`, whose filter is `z = 1`, what `s_zw`'s ranges
 /// answered (the ordered read's filter, `x = 0`, would give the row of least `w` of `x = 0`
 /// whatever its `z`: 13, where the answer is 403). Under `t = 'a'` in its place, `s_tw`'s
-/// key is TEXT, its search 75 and 17 probes of 115, 2,030: the read in order, 2,030 + 1,011,
-/// still costs least, but its margin, 2,030 + 4,042, passes the cheapest read sorted, which
-/// rows by id alone (4,042) would not: sorted.
+/// key is TEXT, its search 75 and 17 probes of 19, 398: the read in order, 398 + 158, still
+/// costs least, but its margin, 398 + 632, passes the cheapest read sorted, which rows by id
+/// alone (632) would not: sorted.
 #[test]
 fn the_fallbacks_filter_and_the_margins_searches() {
     use crate::model::tables::Statistics;

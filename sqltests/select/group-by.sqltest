@@ -314,8 +314,9 @@ test a-grouping-in-its-keys-order {
 # of 2,000 rows, 10 groups of `g`, the indexes `h_gs` and `h_n`: the groups the map gives,
 # their counts and ends, the row a `max` shows, groups after a point, read backwards, and a
 # key in `nocase`, its group showing its first row. As chosen, not analysed, the hops are on
-# trial and give up after a group or two onto the map; after a point the grouping is read in
-# its keys' order, and in `nocase` by the map (`explain/groups.sqltest`).
+# trial, two or three groups of them, and past that give up onto the map; after a point the
+# grouping is read in its keys' order, and so in `nocase`, which gives up onto the map within
+# its first group (`explain/groups.sqltest`).
 setup hops {
     CREATE TABLE d (v INTEGER);
     INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);

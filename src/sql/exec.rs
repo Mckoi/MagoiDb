@@ -13,10 +13,10 @@
 //! included, so that what it checks of the table does not depend on the rows.
 //!
 //! **Reading an index's rows** (`docs/index-picking-plan.md`, section 8). A table's rows
-//! are one record in row id order with nothing that maps an id to its place, so a row
-//! read by its id is a binary search of the record, some twenty entries read to return
-//! one. A few ids are read each by its id; many are sorted and read by one walk of the
-//! record from the first to the last, as a scan reads it. [`WALK_FACTOR`] decides,
+//! are in row id order in chunks of about a leaf, each found by its key, so a row read by
+//! its id is a walk of the tree from its root and one chunk read to return one row. A few
+//! ids are read each by its id; many are sorted and read by one walk of the chunks
+//! from the first to the last, as a scan reads them. [`WALK_FACTOR`] decides,
 //! against the rows that walk would pass ([`Span`], `docs/sql-heuristics-plan.md`,
 //! section 3): ids side by side are walked where they would be few against the table.
 //!
@@ -70,7 +70,7 @@ use super::plan::{
     Skipped, Source, Step, Target, Window,
 };
 use super::{Error, ResultSet};
-use crate::engine::{self, BTreeError, Connector, RecordKey, StopReason};
+use crate::engine::{self, BTreeError, Connector, StopReason};
 use crate::model::tables::{self, Chosen, Table, TableDef, Tx, Value};
 use join::held_bytes;
 use memory::{Charge, Handed, Memory, Most};
@@ -85,17 +85,15 @@ use subquery::Runner;
 pub(super) type Each<'a> = dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error> + 'a;
 
 /// How many times fewer than the rows a walk would pass the ids gathered must be for each
-/// to be read by its id, at a table of up to 300,000 rows: measured by the load tool's
-/// `sql-costs` (`docs/sql-counts-plan.md`, section 9, step 2), where reading ids spread
-/// evenly one by one crossed one walk of the table at about 1 in 55 of its rows on the
-/// laptop server at 100,000 rows and 1 in 85 to 90 at 1,000,000 (measured again after the
-/// review of 29 November 2026; the first runs gave 50 and 85, and 40 and 58 on the
-/// development PC), and set at 64 by the user's decision at that step's gate, 28 November
-/// 2026 (it was 16, not measured). Past 300,000 rows the factor is a function of the
-/// table's length (`choose::BY_LENGTH`, `docs/sql-heuristics-plan.md`, section 4), as a
-/// run reads it ([`Factor::Measured`]); this is the factor a test gives to read as before
+/// to be read by its id, at a table of up to 300,000 rows: where reading ids spread evenly
+/// one by one crossed one walk of the table on the laptop server, 1 in 9 to 11 of its rows,
+/// with the rows in chunks (`docs/chunked-rows-plan.md`, step 5), and set at 10 by the
+/// user's decision at that step's gate, 23 December 2026 (it was 64, for one record of
+/// rows searched by halving). Past 300,000 rows the factor is a function of the table's
+/// length (`choose::BY_LENGTH`, `docs/sql-heuristics-plan.md`, section 4), as a run reads
+/// it ([`Factor::Measured`]); this is the factor a test gives to read alike at every length
 /// ([`Factor::Fixed`]). The estimate's `BY_ID` is the same number.
-pub(super) const WALK_FACTOR: u64 = 64;
+pub(super) const WALK_FACTOR: u64 = 10;
 
 /// The factor of the executor's two reads of an index's ids
 /// (`docs/sql-heuristics-plan.md`, section 4): by the table's length, as a run reads it,
@@ -912,7 +910,7 @@ pub(super) fn skipped_ids<C: Connector>(
             (_, Some(value)) => value,
             (id, None) => {
                 note::by_id();
-                let row = tx.get_of(table, &first, id)?.ok_or_else(|| no_row(table))?;
+                let row = (tx.get_of(table, &first, id)?).ok_or_else(|| no_row(tx, table, id))?;
                 row.into_iter().next().expect("one column chosen")
             }
         };
@@ -960,7 +958,7 @@ fn read_sorted<C: Connector>(
         }
         Ok(())
     } else {
-        walk(fetch.rows(tx, ids[0])?, &ids, table, each)
+        walk(tx, fetch.rows(tx, ids[0])?, &ids, table, each)
     }
 }
 
@@ -1173,7 +1171,7 @@ fn read_index<C: Connector>(
         }
         Ok(())
     } else {
-        walk(fetch.rows(tx, gathered[0])?, &gathered, table, each)
+        walk(tx, fetch.rows(tx, gathered[0])?, &gathered, table, each)
     }
 }
 
@@ -1261,7 +1259,7 @@ pub(super) fn bounds(range: &Range) -> (ops::Bound<&[Value]>, ops::Bound<&[Value
 /// The values of the row `id`, which an index gave.
 pub(super) fn get<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Result<Vec<Value>, Error> {
     note::by_id();
-    tx.get(table, id)?.ok_or_else(|| no_row(table))
+    tx.get(table, id)?.ok_or_else(|| no_row(tx, table, id))
 }
 
 /// A table's rows, each with its id, as a read gives them.
@@ -1368,7 +1366,7 @@ impl<'a> Fetch<'a> {
             None => tx.get(self.table, id)?,
             Some((chosen, _)) => tx.get_of(self.table, chosen, id)?,
         };
-        Ok(self.place(values.ok_or_else(|| no_row(self.table))?))
+        Ok(self.place(values.ok_or_else(|| no_row(tx, self.table, id))?))
     }
 
     /// The rows from id `from` on, in row id order, each with its id.
@@ -1424,7 +1422,7 @@ impl Span {
     /// What a walk of the ids taken costs, in rows walked, in a table of `rows` rows,
     /// for [`by_id`]: the rows from the first id to the last, which the walk passes at
     /// most (ids are leased in runs and rows deleted, so some are gaps), and its start,
-    /// a search of the rows record, priced as one row by id (`factor`); never more than
+    /// a walk of the tree to its first row, priced as one row by id (`factor`); never more than
     /// the table. One id, or a few far apart, is still read by id; two or more side by
     /// side are walked. A factor of 0 reads every id by id (`0 < rows`) and `u64::MAX`
     /// walks (`ids * factor` saturates at `u64::MAX`, never below what this gives).
@@ -1445,7 +1443,8 @@ impl Span {
 /// others passed over, and nothing read after the last, or after `each` answers
 /// [`ControlFlow::Break`]. An id the walk passes without meeting its row is
 /// [`no_row`].
-pub(super) fn walk(
+pub(super) fn walk<C: Connector>(
+    tx: &Tx<C>,
     rows: impl Iterator<Item = Result<(u64, Vec<Value>), engine::Error>>,
     ids: &[u64],
     table: &Table,
@@ -1465,30 +1464,46 @@ pub(super) fn walk(
             continue;
         }
         if id > next {
-            return Err(no_row(table));
+            return Err(no_row(tx, table, next));
         }
         wanted.next();
         if each(Some(id), values)?.is_break() || wanted.peek().is_none() {
             return Ok(());
         }
     }
-    Err(no_row(table))
+    let missed = *wanted.peek().expect("the walk ends at the last id");
+    Err(no_row(tx, table, missed))
 }
 
-/// An id an index gave whose row the table lacks: the table's rows record is
-/// malformed.
-pub(super) fn no_row(table: &Table) -> Error {
-    let err = tables::Error::Malformed {
-        key: rows_record(table),
-        why: "an index names a row the table does not have",
+/// The row `id`, which an index gave and the table lacks: the chunk of the table's rows that
+/// would hold it is malformed. An error in finding that chunk stands in its place.
+pub(super) fn no_row<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Error {
+    disagree(
+        tx,
+        table,
+        id,
+        "an index names a row the table does not have",
+    )
+}
+
+/// The row `id`, which the table has, as an index gave it, and whose own values the same index
+/// has no entry at: the chunk that holds it is named, as [`no_row`]'s is.
+pub(super) fn no_entry<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Error {
+    disagree(
+        tx,
+        table,
+        id,
+        "an index lacks the entry of a row the table has",
+    )
+}
+
+/// An index and its table disagree about the row `id`: `why`, at the row's chunk.
+fn disagree<C: Connector>(tx: &Tx<C>, table: &Table, id: u64, why: &'static str) -> Error {
+    let err = match table.chunk_of(tx, id) {
+        Ok(key) => engine::Error::from(tables::Error::Malformed { key, why }),
+        Err(err) => err,
     };
-    crate::engine::Error::from(err).into()
-}
-
-/// The key of a table's rows record, by the layout `tables` documents for its keys:
-/// `[table u32][kind u8][part u24][low u64]`, the kind of a rows record 2.
-fn rows_record(table: &Table) -> RecordKey {
-    RecordKey::from_u128(u128::from(table.id()) << 96 | 2 << 88)
+    err.into()
 }
 
 /// What this thread's reads took, for the tests: the rows read by id, and the rows

@@ -951,10 +951,11 @@ fn conditions_that_can_fail_wait() {
 /// Weighed by the estimate (section 10): each candidate applied, costed and kept where the
 /// block costs less with it, by its tables' own lengths; the four rows of section 10's
 /// table, 1,000 users and 10,000 orders, ten a user, with no index on the correlating
-/// column and with one; what the plan reads; and a block that runs for each row, whose
+/// column and with one, at the prices `docs/chunked-rows-plan.md` set since, under which the
+/// indexed count is run for each user and no longer made a join; what the plan reads; and a block that runs for each row, whose
 /// set's whole cost is counted in the one run weighed. With none of `docs/sql-new-reads-plan.md`'s
-/// reads (a set keyed, a lookup kept): the table as the plan measured it, which that plan's
-/// gate 1 measures again with them (its section 15).
+/// reads (a set keyed, a lookup kept): the table's reads as the plan had them, which that
+/// plan's gate 1 measured again with them (its section 15).
 #[test]
 fn weighed_by_the_estimate() {
     use crate::sql::plan::sub::WEIGHED;
@@ -1001,7 +1002,7 @@ fn weighed_by_the_estimate() {
         ),
         (
             "SELECT u.id, (SELECT count(*) FROM indexed o WHERE o.user_id = u.id) FROM users u",
-            true,
+            false,
         ),
         (
             "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)",
@@ -1022,12 +1023,13 @@ fn weighed_by_the_estimate() {
         eprintln!("{text}: as it is and with the set {weighed:?}");
         assert_eq!(weighed.len(), 1, "{text}");
         let (before, after) = weighed[0];
-        // Section 10's table, the block's own read of 1,000 rows beside it.
+        // Section 10's rows at today's prices, not the table's own numbers, the block's own read
+        // of 1,000 rows beside each.
         let want = match (text.contains("indexed"), text.contains("EXISTS")) {
             (false, false) => (10_001_000.0, 312_000.0),
-            (true, false) => (665_000.0, 312_000.0),
-            (false, true) => (1_001_000.0, 86_000.0),
-            (true, true) => (67_400.0, 86_000.0),
+            (true, false) => (125_000.0, 312_000.0),
+            (false, true) => (1_001_000.0, 32_000.0),
+            (true, true) => (13_400.0, 32_000.0),
         };
         let near = |a: f64, b: f64| (a - b).abs() <= b * 0.01;
         assert!(

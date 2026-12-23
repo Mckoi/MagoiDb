@@ -986,7 +986,13 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         super::support::check_text(&plan);
         let debug = format!("{plan:?}");
         if debug.contains("access: Index") {
-            assert!(debug.contains("ids: Sorted"), "{debug}");
+            // In row id order, or, for a window's few rows, in its keys' order, giving up onto
+            // a fallback (`docs/sql-ordered-reads-plan.md`, section 12).
+            assert!(
+                debug.contains("ids: Sorted")
+                    || debug.contains("ids: In") && debug.contains("then: Then"),
+                "{debug}"
+            );
             seen.through_an_index += 1;
         }
         let failures = every_failure(&q, &rows);

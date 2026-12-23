@@ -1833,7 +1833,7 @@ fn the_new_reads_lines() {
                 "  ids: sorted",
                 "  columns: id, s",
                 "  filter: s = 3",
-                "  gives up after: 1 values of g, then: a scan",
+                "  gives up after: 3 values of g, then: a scan",
                 "output: id INTEGER = id",
             ],
         ),

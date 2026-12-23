@@ -7,7 +7,7 @@
 //! analysed, a grown table's values as analysed; what a plan reads; each set's rows against
 //! the reference at three factors; and gate 1 of `docs/sql-new-reads-plan.md`'s weighing with
 //! the set keyed (the rest pinned to the rule as it was). The costs are worked out from the
-//! prices: a search of an INTEGER key 11 up to 1,000 rows, 17 at 3,000, a row by id 64, `TRY`
+//! prices: a search of an INTEGER key 11 up to 1,000 rows, 17 at 3,000, a row by id 10, `TRY`
 //! 0.3.
 
 use super::support::{Sim, check_text, plan_with, rows_with, run, setup_tables};
@@ -18,7 +18,7 @@ use crate::sql::plan::{Analysed, Choices, NewReads, Reads, Tuning, Weigh};
 
 /// `u` (100 rows: `id`, `g` = `id % 2`, NOT NULL); `o` (1,000 rows, `uid` = `i % 100 + 1`,
 /// 100 values, an index on it); `q` (1,000 rows, `uid` = `i`, every value, an index on it);
-/// `oa` and `ob` (3,000 rows, `uid` = `i % 400 + 1`, `v` = `i % 2` NOT NULL, an index on `uid`, and
+/// `oa` and `ob` (3,000 rows, `uid` = `i % 100 + 1`, `v` = `i % 2` NOT NULL, an index on `uid`, and
 /// on `v` for `oa` alone); `n` (100 rows, `g` = `i % 2`, no index on `g`). Analysed where
 /// `analysed`.
 fn tables(name: &str, analysed: bool) -> (impl Sized, impl Sized, Tx<Sim>) {
@@ -51,7 +51,7 @@ fn tables(name: &str, analysed: bool) -> (impl Sized, impl Sized, Tx<Sim>) {
         "CREATE INDEX oa_v ON oa (v)".to_string(),
         format!(
             "INSERT INTO oa VALUES {}",
-            rows(3_000, &|i| format!("({i}, {}, {})", i % 400 + 1, i % 2))
+            rows(3_000, &|i| format!("({i}, {}, {})", i % 100 + 1, i % 2))
         ),
         "CREATE TABLE ob (id INTEGER PRIMARY KEY, uid INTEGER, v INTEGER NOT NULL)".to_string(),
         "CREATE INDEX ob_uid ON ob (uid)".to_string(),
@@ -126,10 +126,10 @@ fn same_rows(tx: &mut Tx<Sim>, text: &str, choices: &Choices) {
 
 /// (a), an aggregate: `o`'s 100 values of `uid` analysed make a set of 100 rows, `100 *
 /// 0.3 + 2 * 1,000 / 100` (its read counted twice for its making, `SET_MAKING`), 50,
-/// against a run's search and its 10 rows by id, 11 + 640: taken; `q`'s 1,000 values, 300 +
-/// 20 against 11 + 64: the runs. Not analysed, or with the section off, the runs, as before.
-/// Under `LIMIT 3` the items are made for three rows, `30 + 667`, the runs; under `LIMIT
-/// 4`, `30 + 500`, the set (before gate 2 counted the read once, `LIMIT 1` and `LIMIT 2`).
+/// against a run's search and its 10 rows by id, 11 + 100: taken; `q`'s 1,000 values, 300 +
+/// 20 against 11 + 10: the runs. Not analysed, or with the section off, the runs, as before.
+/// Under `LIMIT 24` the items are made for 24 rows, `30 + 83`, the runs; under `LIMIT 25`,
+/// `30 + 80`, the set.
 /// (A block of one table with sort keys and a window is no candidate: the subquery joins
 /// plan's section 4.)
 #[test]
@@ -144,11 +144,11 @@ fn an_aggregate_where_an_index_answers() {
     same_rows(&mut tx, text, &chosen);
     let every = "SELECT u.id, (SELECT count(*) FROM q WHERE q.uid = u.id) FROM u";
     assert!(!made_set(&tx, every, &chosen));
-    let three = format!("{text} LIMIT 3");
-    assert!(!made_set(&tx, &three, &chosen));
-    let four = format!("{text} LIMIT 4");
-    assert!(made_set(&tx, &four, &chosen));
-    same_rows(&mut tx, &four, &chosen);
+    let below = format!("{text} LIMIT 24");
+    assert!(!made_set(&tx, &below, &chosen));
+    let at = format!("{text} LIMIT 25");
+    assert!(made_set(&tx, &at, &chosen));
+    same_rows(&mut tx, &at, &chosen);
     // A subquery of two tables: no statistics of one bound its set.
     let joined = "SELECT u.id, (SELECT count(*) FROM o JOIN q ON q.id = o.id \
                   WHERE o.uid = u.id) FROM u";
@@ -156,8 +156,8 @@ fn an_aggregate_where_an_index_answers() {
 }
 
 /// (a), an `IN` and a `NOT IN`: on `oa`, whose item `v` an index starts with (2 values), the
-/// set is bounded by 400 times 2, 800, `240 + 6,000 / n` against a run's 17 + 7.5 rows by
-/// id, 497: taken; on `ob`, no index on `v`, by its 3,000 rows, 900 and more: the runs. A
+/// set is bounded by 100 times 2, 200, `60 + 6,000 / n` against a run's 17 + 30 rows by
+/// id, 317: taken; on `ob`, no index on `v`, by its 3,000 rows, 900 and more: the runs. A
 /// window with no sort key cuts `n` (`LIMIT 1`: the runs), its offset among it (`LIMIT 1
 /// OFFSET 50`: the set), and a `SELECT DISTINCT`'s window cuts nothing (the set).
 #[test]
@@ -183,17 +183,17 @@ fn an_in_bounded_by_its_items_values() {
     same_rows(&mut tx, &format!("{distinct} LIMIT 1"), &chosen);
 }
 
-/// (a) on a table grown since its analysis: `og` analysed at 1,000 rows of 250 values of
-/// `uid`, then grown to 5,000. Its set is taken to have grown with it, 1,250 rows, and its
-/// run to read the rows a value as analysed, 4: `375 + 100` against a search of 20 and 256,
-/// the runs; before it grew, `75 + 20` against 267, the set. With the live length in place
-/// of the rows analysed, a run would read 20 rows a value and the set be taken.
+/// (a) on a table grown since its analysis: `og` analysed at 1,000 rows of 100 values of
+/// `uid`, then grown to 5,000. Its set is taken to have grown with it, 500 rows, and its
+/// run to read the rows a value as analysed, 10: `150 + 100` against a search of 20 and 100,
+/// the runs; before it grew, `30 + 20` against 111, the set. With the live length in place
+/// of the rows analysed, a run would read 50 rows a value and the set be taken.
 #[test]
 fn a_grown_table() {
     let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_grown", false);
     let rows: Vec<String> = (1..=1_000)
-        .map(|i| format!("({i}, {})", i % 250 + 1))
+        .map(|i| format!("({i}, {})", i % 100 + 1))
         .collect();
     for text in [
         "CREATE TABLE og (id INTEGER PRIMARY KEY, uid INTEGER)".to_string(),
@@ -279,9 +279,9 @@ fn exists_whose_outer_columns_have_many_values() {
 /// than its column's (the review's): the set is bounded by those columns' values only where
 /// every key is among them in its column's collation, and a key past them by its own
 /// values. On `ob` (an index on `uid` alone) an aggregate correlated by `uid` and `v`: its
-/// `v` has no index of its own, so the set is `L`, 3,000 rows, `900 + 60` against 497, the
-/// runs, where `uid`'s 400 values alone would take it (`120 + 60`); on `oa`, `v` bounded by
-/// `oa_v`'s 2 values, 800 rows, `240 + 60`, the set. An `IN` whose item is in `nocase`
+/// `v` has no index of its own, so the set is `L`, 3,000 rows, `900 + 60` against 317, the
+/// runs, where `uid`'s 100 values alone would take it (`30 + 60`); on `oa`, `v` bounded by
+/// `oa_v`'s 2 values, 200 rows, `60 + 60`, the set. An `IN` whose item is in `nocase`
 /// takes its values from an index in `nocase`, and one compared in `binary` does not: `L`
 /// again, the runs.
 #[test]
@@ -297,7 +297,7 @@ fn a_key_past_the_index_or_in_another_collation() {
         format!(
             "INSERT INTO ot VALUES {}",
             (1..=3_000)
-                .map(|i| format!("({i}, {}, '{}')", i % 400 + 1, ["a", "A"][i % 2]))
+                .map(|i| format!("({i}, {}, '{}')", i % 100 + 1, ["a", "A"][i % 2]))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -324,16 +324,24 @@ fn a_key_past_the_index_or_in_another_collation() {
 
 /// The rows a run is made for (the review's): a select item under a `SELECT DISTINCT` with a
 /// `GROUP BY` is made for each group, as without the `DISTINCT` (`u.g`'s 2 groups: `30 +
-/// 1,000` against 651, the runs; a `DISTINCT` of its item alone, which no key proves away),
+/// 1,000` against 111, the runs; a `DISTINCT` of its item alone, which no key proves away),
 /// and under a `DISTINCT` alone for each row (100: the set);
 /// a conjunct's runs no more than the rows the read gives, where the read answers a conjunct
-/// by statistics: `ob`'s `uid = 1`, 7.5 rows as analysed, where its share of a tenth would
-/// take 75 rows to reach the `IN` (`240 + 80` against 497, the set) and not 7.5 (`240 +
+/// by statistics: `ox`'s `uid = 1`, 7.5 rows as analysed, where its share of a tenth would
+/// take 75 rows to reach the `IN` (`60 + 80` against 317, the set) and not 7.5 (`60 +
 /// 800`, the runs).
 #[test]
 fn the_rows_a_run_is_made_for() {
     let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_runs", true);
+    for text in [
+        "CREATE TABLE ox (id INTEGER PRIMARY KEY, uid INTEGER, v INTEGER NOT NULL)",
+        "CREATE INDEX ox_uid ON ox (uid)",
+        "INSERT INTO ox SELECT id, mod(id, 400) + 1, v FROM ob",
+        "ANALYZE ox",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
     let item = "(SELECT count(*) FROM o WHERE o.uid = u.g)";
     let grouped = format!("SELECT DISTINCT {item} FROM u GROUP BY u.g");
     assert!(!made_set(&tx, &grouped, &chosen));
@@ -342,20 +350,20 @@ fn the_rows_a_run_is_made_for() {
     let distinct = "SELECT DISTINCT u.g, (SELECT count(*) FROM o WHERE o.uid = u.id) FROM u";
     assert!(made_set(&tx, distinct, &chosen));
     same_rows(&mut tx, distinct, &chosen);
-    let reached = "SELECT x.id FROM ob x WHERE x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id) \
+    let reached = "SELECT x.id FROM ox x WHERE x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id) \
                    AND x.uid = 1";
     assert!(!made_set(&tx, reached, &chosen));
     same_rows(&mut tx, reached, &chosen);
-    let all = "SELECT x.id FROM ob x WHERE x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id)";
+    let all = "SELECT x.id FROM ox x WHERE x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id)";
     assert!(made_set(&tx, all, &chosen));
 }
 
 /// The rows a conjunct's run is made for in the order evaluated (`docs/sql-filter-order-plan.md`,
 /// the review's): `ow`, 3,000 rows like `ob`'s, its `c` no index answers, so `c = 7` keeps a
 /// tenth of a value's guess, `1 / 300`, and no read caps the runs. Written before `c = 7`,
-/// the `IN` is evaluated after it, for some 10 rows, `240 + 600` against 497: the runs, as
+/// the `IN` is evaluated after it, for some 10 rows, `60 + 600` against 317: the runs, as
 /// written the other way round; in the order written (`FilterOrder::Written`) for 3,000,
-/// `240 + 2`: the set, as before the filter's order.
+/// `60 + 2`: the set, as before the filter's order.
 #[test]
 fn the_runs_in_the_order_evaluated() {
     use crate::sql::plan::FilterOrder;
@@ -447,10 +455,11 @@ fn what_a_plan_reads() {
 }
 
 /// Gate 1 of `docs/sql-new-reads-plan.md` (stage 6's rule widened, the set keyed): an `EXISTS`
-/// and a `NOT EXISTS` an index answers the correlation of, their outer column a key (`u.id`),
-/// weighed with the set priced keyed: `o`'s 100 values of `uid` a set of 100 rows, a probe
-/// `0.1 * log2 100` and its one match tried, 0.3, the read twice over 100 runs, 20, and the
-/// key made once, 0.7, some 22 against a run's 11 + 640: the set; as it was, the runs. Their
+/// and a `NOT EXISTS` an index answers the correlation of, their outer column a key (`q.id`,
+/// 1,000 rows), weighed with the set priced keyed: `o`'s 100 values of `uid` a set of 100
+/// rows, a probe `0.1 * log2 100` and its one match tried, 0.3, the read twice over 1,000
+/// runs, 2, and the key made once, some 3 against a run's 11 and the first row it finds, 10:
+/// the set; as it was, the runs. Of `u`'s 100 rows, 20 for the read twice: the runs. Their
 /// outer column no key and of 2 values (`u.g` against `oa_v`): the runs (check (3),
 /// `MANY_VALUES`); under a `LIMIT` with no sort key: the runs.
 #[test]
@@ -458,7 +467,9 @@ fn exists_an_index_answers_weighed_keyed() {
     let (_c, _magoi, mut tx) = tables("sql_widened_keyed", true);
     let keyed = Choices::default();
     for form in ["EXISTS", "NOT EXISTS"] {
-        let text = format!("SELECT u.id FROM u WHERE {form} (SELECT 1 FROM o WHERE o.uid = u.id)");
+        let fewer = format!("SELECT u.id FROM u WHERE {form} (SELECT 1 FROM o WHERE o.uid = u.id)");
+        assert!(!made_set(&tx, &fewer, &keyed), "{form}");
+        let text = format!("SELECT q.id FROM q WHERE {form} (SELECT 1 FROM o WHERE o.uid = q.id)");
         assert!(made_set(&tx, &text, &keyed), "{form}");
         assert!(!made_set(&tx, &text, &as_it_was()), "{form}");
         same_rows(&mut tx, &text, &keyed);

@@ -393,7 +393,7 @@ impl Ix {
     }
 
     /// The index's values of `row`, from the cache of probed rows if it has them, or
-    /// read from the rows record.
+    /// read from its chunk of rows.
     fn row_key<S: Snapshot>(
         &self,
         s: &S,
@@ -504,7 +504,7 @@ impl Ix {
     }
 
     /// Puts `row`, whose values in the index's columns are `key`, in its place. The
-    /// rows record must hold the row's new values.
+    /// table's rows must hold the row's new values.
     pub(crate) fn put_in(
         &self,
         e: &mut impl Edit,
@@ -537,7 +537,7 @@ impl Ix {
         self.list::<T>().insert_at(e, at, &slot).map_err(stored)
     }
 
-    /// Takes `row`, whose values in the index's columns are `key`, out. The rows record
+    /// Takes `row`, whose values in the index's columns are `key`, out. The table's rows
     /// must still hold the row's old values.
     pub(crate) fn take_out(
         &self,

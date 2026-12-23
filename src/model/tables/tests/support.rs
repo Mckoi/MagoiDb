@@ -3,11 +3,14 @@
 //! or one `tables` partition and its handle; the tests' commit loop; the model's error
 //! inside a call's; and random values of each type.
 
+use std::io::Read;
 use std::sync::Arc;
 
-use crate::engine::{self, CommitRejection, Engine, Head, Partition};
+use crate::engine::{self, CommitRejection, Engine, Head, Partition, Snapshot};
 use crate::model::tables::Collations;
 use crate::model::tables::merge::{Paths, Tables};
+use crate::model::tables::rows_keys;
+use crate::model::tables::value::decode_row_id;
 use crate::model::tables::worth_another_attempt;
 use crate::model::tables::{self, Column, Db, Index, Tx, Type, Value};
 use crate::model::{Backoff, named};
@@ -18,6 +21,50 @@ use crate::test_support::{
 };
 
 pub(super) type Sim = SimConnector;
+
+/// The chunks of `table`'s rows in `s`, in key order: each one's fence and its bytes.
+pub(super) fn chunks<S: Snapshot>(s: &S, table: u32) -> Vec<(u64, Vec<u8>)> {
+    (s.keys(rows_keys(table)))
+        .map(|key| {
+            let mut record = s.record(key.unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            record.read_to_end(&mut bytes).unwrap();
+            (record.key().as_u128() as u64, bytes)
+        })
+        .collect()
+}
+
+/// The row ids of a chunk's entries, in the order stored.
+pub(super) fn ids_of(chunk: &[u8]) -> Vec<u64> {
+    let entries = chunk.strip_suffix(&[0xFF]).expect("an entry's end");
+    (entries.split(|&b| b == 0xFF))
+        .map(|entry| decode_row_id(entry).expect("a row id"))
+        .collect()
+}
+
+/// Checks the chunks of `table`'s rows in `s`, whose writes cut at `max` bytes: the ids go
+/// up, each above the fence before and at most its own chunk's, no chunk is empty, and none
+/// with two rows is longer than `max`. Returns the ids of each chunk with its fence.
+pub(super) fn check_chunks<S: Snapshot>(s: &S, table: u32, max: usize) -> Vec<(u64, Vec<u64>)> {
+    let mut least = 0;
+    let found: Vec<(u64, Vec<u64>)> = (chunks(s, table).into_iter())
+        .map(|(fence, bytes)| {
+            let ids = ids_of(&bytes);
+            assert!(
+                bytes.len() <= max || ids.len() == 1,
+                "{} bytes",
+                bytes.len()
+            );
+            for &id in &ids {
+                assert!(least <= id && id <= fence, "{least} <= {id} <= {fence}");
+                least = id.saturating_add(1);
+            }
+            least = fence.saturating_add(1);
+            (fence, ids)
+        })
+        .collect();
+    found
+}
 
 /// A cluster, a system on it and a `named` partition named "db". Bind all three, so
 /// that they drop in reverse order.

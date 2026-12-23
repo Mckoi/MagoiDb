@@ -775,7 +775,8 @@ fn a_row_set_is_a_made_read() {
     );
     assert!(debug.contains("filter: Some(Row(InSubquery"), "{debug}");
     same_as_the_twin(&mut tx, text);
-    // The rule of the set: one row, one range, read where 100 is below 200; each row of
+    // The rule of the set: one row, one range, read where its search, 11 and 4 probes of 9,
+    // 47, is below 200; each row of
     // it read by its id, and the subquery's one row of `v` by its id too.
     let reads = |tx: &mut Tx<Sim>, text: &str| {
         let prepared = sql::prepare(text).unwrap();
@@ -786,15 +787,26 @@ fn a_row_set_is_a_made_read() {
     };
     let one = (1..=200).filter(|i| i % 10 == 2 && i % 7 == 3).count() as u64;
     assert_eq!(reads(&mut tx, text), ((one + 1, 0), one));
-    // Two complete rows: 200 is not below 200, and the table is scanned; the partial row
-    // (2, NULL) is no point and does not count.
-    let text = "SELECT id FROM w WHERE (a, b) IN (SELECT x, y FROM v)";
-    let rows = (1..=200)
-        .filter(|i| (i % 10, i % 7) == (2, 3) || (i % 10, i % 7) == (4, 1))
-        .count() as u64;
-    assert_eq!(reads(&mut tx, text), ((0, 4 + 200), rows));
+    // Four complete rows, 188, are read by their ids; five, 235, are not below 200, and the
+    // table is scanned; the partial row (2, NULL) is no point and does not count.
+    exec(
+        &mut tx,
+        "INSERT INTO v VALUES (5, 1, 1), (6, 3, 3), (7, 5, 5)",
+    );
+    let kept = |points: &[(i32, i32)]| {
+        (1..=200)
+            .filter(|i| points.contains(&(i % 10, i % 7)))
+            .count() as u64
+    };
+    let points = [(2, 3), (4, 1), (1, 1), (3, 3), (5, 5)];
+    let text = "SELECT id FROM w WHERE (a, b) IN (SELECT x, y FROM v WHERE x + 0 < 5)";
+    let four = kept(&points[..4]);
+    assert_eq!(reads(&mut tx, text), ((four, 7), four));
     same_as_the_twin(&mut tx, text);
-    let text = "SELECT id FROM w WHERE (a, b) IN (SELECT x, y FROM v WHERE id >= 3)";
+    let text = "SELECT id FROM w WHERE (a, b) IN (SELECT x, y FROM v)";
+    assert_eq!(reads(&mut tx, text), ((0, 7 + 200), kept(&points)));
+    same_as_the_twin(&mut tx, text);
+    let text = "SELECT id FROM w WHERE (a, b) IN (SELECT x, y FROM v WHERE id IN (3, 4))";
     let ((by_id, walked), _) = reads(&mut tx, text);
     assert_eq!((by_id, walked), (one + 2, 0), "the partial row is no point");
     same_as_the_twin(&mut tx, text);

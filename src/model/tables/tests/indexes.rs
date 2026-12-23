@@ -10,14 +10,15 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use super::support::{
-    Sim, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables, transact,
+    Sim, chunks, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables,
+    transact,
 };
-use crate::engine::RecordKey;
+use crate::engine::{RecordKey, Snapshot};
 use crate::model::tables::index::{compare_value, prefix, value_of_prefix};
 use crate::model::tables::schema::Schema;
 use crate::model::tables::{
     Collations, Column, Db, Error, Index, Table, TableDef, Type, Value, index_key, large_key,
-    rows_key, sequence_key,
+    rows_keys, sequence_key,
 };
 use crate::test_support::Rng;
 
@@ -1024,8 +1025,8 @@ fn what_an_index_definition_refuses() {
 }
 
 /// In an index of one INTEGER column with distinct values, the prefixes decide every
-/// comparison, so a search reads no row: it works with the rows record replaced by bytes
-/// that do not read. Without the prefix, the search fails on them.
+/// comparison, so a search reads no row: it works with every chunk of the rows replaced by
+/// bytes that do not read. Without the prefix, the search fails on them.
 #[test]
 fn a_prefix_that_decides_reads_no_row() {
     let (_c, _magoi, db) = setup_tables("tables_indexes_no_read");
@@ -1049,7 +1050,13 @@ fn a_prefix_that_decides_reads_no_row() {
             .unwrap();
     }
     let flags = ids(tx.index_from(&t, "f", &[Value::Boolean(true)]));
-    tx.raw().put(rows_key(t.id()), &[1, 2, 0xFF]).unwrap();
+    let chunks: Vec<RecordKey> = (tx.keys(rows_keys(t.id())))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(chunks.len() > 5, "{chunks:?}");
+    for key in chunks {
+        tx.raw().put(key, &[1, 2, 0xFF]).unwrap();
+    }
     assert_eq!(
         ids(tx.index_from(&t, "v", &[Value::Integer(30)])),
         (11..=20).collect::<Vec<_>>()
@@ -1173,7 +1180,7 @@ fn a_handle_without_a_collation_an_index_uses_cannot_read_it() {
 }
 
 /// `load_table` builds the records that creating the table and inserting each row
-/// build: the rows record, every index and the large values, byte for byte.
+/// build: every chunk of the rows, every index and the large values, byte for byte.
 #[test]
 fn a_loaded_table_is_what_inserts_build() {
     let (_c, _magoi, db) = setup_tables("tables_indexes_load");
@@ -1212,7 +1219,9 @@ fn a_loaded_table_is_what_inserts_build() {
         assert!(!a.is_empty());
         assert_eq!(a, b);
     };
-    same(rows_key(loaded.id()), rows_key(inserted.id()));
+    let rows_loaded = chunks(&raw, loaded.id());
+    assert!(rows_loaded.len() > 20, "{} chunks", rows_loaded.len());
+    assert_eq!(rows_loaded, chunks(&raw, inserted.id()));
     for i in 1..=idx.len() as u16 {
         same(index_key(loaded.id(), i), index_key(inserted.id(), i));
     }

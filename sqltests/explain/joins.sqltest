@@ -268,9 +268,8 @@ test a-join-in-its-keys-order {
         '        index orders_user: all'
         '        ids: index order'
         '        columns: user_id, at'
-        '      hold users AS u'
-        '        keyed by: o.user_id = u.id'
-        '        joining: o.user_id = u.id'
+        '      lookup users AS u'
+        '        index users_pkey, for each outer row: id = o.user_id'
         'output: name TEXT = u.name, at INTEGER = o.at'
     }
     EXPLAIN SELECT u.name, o.at FROM users u JOIN orders o ON o.user_id = u.id WHERE (SELECT count(*) FROM orders p WHERE p.user_id = u.id AND p.total = o.total) > 0 ORDER BY u.id DESC, o.at DESC LIMIT 2;
@@ -439,13 +438,13 @@ test a-chain-past-the-first-table {
         '    index customers_pkey: id > NULL AND id < 4'
         '    ids: sorted'
         '    rows: id from the index'
-        '    estimate: 3 rows read (counted), 3 kept, cost 204'
+        '    estimate: 3 rows read (counted), 3 kept, cost 42'
         '  fill with NULLs'
         '    lookup v AS w'
         '      index v_k, for each outer row: k = c.id'
         '      columns: id'
-        '      estimate: for 3 outer rows, 1 rows read each (guessed), 1 kept, cost 58'
-        '  estimate: 3 rows, cost 261'
+        '      estimate: for 3 outer rows, 1 rows read each (guessed), 1 kept, cost 37'
+        '  estimate: 3 rows, cost 79'
         'output: id INTEGER = c.id, id INTEGER = w.id'
     }
 }

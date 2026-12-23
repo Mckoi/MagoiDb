@@ -1,6 +1,6 @@
 //! Tests of the table model, on a simulated cluster with the caps of the client API's
-//! tests, so that a rows record of more than a few rows spans several leaves and
-//! levels.
+//! tests, and with chunks of rows cut at 64 bytes (`store::DEFAULT_CHUNK_MAX`), so that a
+//! table of a few rows spans several chunks and leaves.
 
 mod alter;
 mod alter_merge;
@@ -8,8 +8,11 @@ mod batch;
 mod catalog;
 mod catch_up;
 mod chosen;
+mod chunk_merge;
+mod chunks;
 mod codec;
 mod faults;
+mod fullness;
 mod index_names;
 mod indexes;
 mod keys;

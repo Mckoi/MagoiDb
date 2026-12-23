@@ -14,6 +14,7 @@ mod correlated;
 mod costs;
 mod create_table;
 mod cut;
+mod damaged;
 mod delete;
 mod depth;
 mod derived;

@@ -36,7 +36,7 @@ use std::ops::ControlFlow;
 use super::join::held_bytes;
 use super::memory::{Charge, Handed};
 use super::order::{Held, key_values};
-use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_row, outputs};
+use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_entry, outputs};
 use crate::engine::Connector;
 use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
@@ -256,15 +256,15 @@ fn answered_rows<C: Connector>(
                 };
                 match found {
                     Walked::GaveUp => return mapped(tx, input, env, limits, group),
-                    Walked::Kept(mut row) => {
+                    Walked::Kept(id, mut row) => {
                         if *max && (*shows || !*exact) {
                             let key = key_of(row[*column].clone());
                             let ids =
                                 tx.index_range(table, index, Included(&key), Included(&key))?;
                             row = match walk.first(ids)? {
-                                Walked::Kept(row) => row,
+                                Walked::Kept(_, row) => row,
                                 Walked::GaveUp => return mapped(tx, input, env, limits, group),
-                                Walked::None => return Err(no_row(table)),
+                                Walked::None => return Err(no_entry(tx, table, id)),
                             };
                         }
                         let value = row[*column].clone();
@@ -281,7 +281,7 @@ fn answered_rows<C: Connector>(
                             let ids =
                                 tx.index_range(table, index, Included(&key), Included(&key))?;
                             match walk.first(ids)? {
-                                Walked::Kept(row) => shown = Some(row),
+                                Walked::Kept(_, row) => shown = Some(row),
                                 Walked::GaveUp => return mapped(tx, input, env, limits, group),
                                 Walked::None => {}
                             }
@@ -396,8 +396,8 @@ fn hopped<C: Connector>(
         // Read backwards, the hop's entry is the point's last: where the plan says, its first by
         // id is read for the row the group shows.
         if hops.first {
-            let id =
-                first(Included(&point), Included(&point), false)?.ok_or_else(|| no_row(table))?;
+            let id = first(Included(&point), Included(&point), false)?
+                .ok_or_else(|| no_entry(tx, table, id))?;
             row = get(tx, table, id)?;
         }
         let mut shown: Option<Vec<Value>> = None;
@@ -421,7 +421,7 @@ fn hopped<C: Connector>(
                                     .chain([end[*column].clone()])
                                     .collect();
                                 let id = first(Included(&key), Included(&key), false)?
-                                    .ok_or_else(|| no_row(table))?;
+                                    .ok_or_else(|| no_entry(tx, table, id))?;
                                 end = get(tx, table, id)?;
                             }
                             let value = end[*column].clone();
@@ -486,8 +486,8 @@ fn first_place(table: &Table, index: &str) -> Option<usize> {
 
 /// What [`Kept::first`] found.
 enum Walked {
-    /// The row of the first entry the filter keeps.
-    Kept(Vec<Value>),
+    /// The id and the row of the first entry the filter keeps.
+    Kept(u64, Vec<Value>),
     /// No entry, or none the filter keeps.
     None,
     /// Past the budget: nothing found.
@@ -551,9 +551,10 @@ impl<'a, 'e, C: Connector> Kept<'a, 'e, C> {
                 return Ok(Walked::GaveUp);
             }
             self.read += 1;
-            let row = get(self.tx, self.table, id?)?;
+            let id = id?;
+            let row = get(self.tx, self.table, id)?;
             if self.most.is_none() || keeps(self.filter, &row, self.env)? {
-                return Ok(Walked::Kept(row));
+                return Ok(Walked::Kept(id, row));
             }
         }
         Ok(Walked::None)

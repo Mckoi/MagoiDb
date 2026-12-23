@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 
 use super::support::{Sim, model_err, query, run, setup_tables};
-use crate::model::tables::{self, Table, Tx, Value, rows_key};
+use crate::engine::Snapshot;
+use crate::model::tables::{self, Table, Tx, Value, chunk_key};
 use crate::sql::exec::{self, Span, WALK_FACTOR, by_id, get, walk};
 use crate::sql::plan::{Access, Ids, Node, Plan};
 use crate::sql::{self, Params, ResultSet};
@@ -44,22 +45,22 @@ fn ints(rows: &[Vec<Value>]) -> Vec<i64> {
 /// `ids * factor` against the table's rows: below is by id, at or above a walk.
 #[test]
 fn the_choice_at_its_edge() {
-    assert!(by_id(1, 65, WALK_FACTOR));
-    assert!(!by_id(1, 64, WALK_FACTOR));
-    assert!(by_id(2, 129, WALK_FACTOR));
-    assert!(!by_id(2, 128, WALK_FACTOR));
+    assert!(by_id(1, 11, WALK_FACTOR));
+    assert!(!by_id(1, 10, WALK_FACTOR));
+    assert!(by_id(2, 21, WALK_FACTOR));
+    assert!(!by_id(2, 20, WALK_FACTOR));
     // A table of one row: its one id is walked.
     assert!(!by_id(1, 1, WALK_FACTOR));
     // The tests' two ends: always by id, always a walk.
     assert!(by_id(1_000_000, 1_000_001, 0));
     assert!(!by_id(1, u64::MAX, u64::MAX));
-    assert_eq!(WALK_FACTOR, 64);
+    assert_eq!(WALK_FACTOR, 10);
 }
 
-/// The choice, seen by what was read: in a table of 192 rows whose `a` falls as the row id
-/// rises, two rows at the table's two ends are read by id (`2 * 64 < 192`, their span the
-/// table) and three by a walk (`3 * 64 = 192`); two side by side are walked (`128 >= 2 +
-/// 64`: their span and a walk's start, `docs/sql-heuristics-plan.md`, section 3). Every
+/// The choice, seen by what was read: in a table of 30 rows whose `a` falls as the row id
+/// rises, two rows at the table's two ends are read by id (`2 * 10 < 30`, their span the
+/// table) and three by a walk (`3 * 10 = 30`); two side by side are walked (`20 >= 2 +
+/// 10`: their span and a walk's start, `docs/sql-heuristics-plan.md`, section 3). Every
 /// read gives row id order, by id as well (its gate 1's decision 9: the ids sorted first;
 /// by id they came in the index's order before). One id, no id, and a table of one row.
 #[test]
@@ -69,29 +70,29 @@ fn the_choice_in_the_order_of_the_rows() {
     run(&mut tx, "CREATE TABLE t (id INTEGER, a INTEGER)").unwrap();
     run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
     let table = tx.table("t").unwrap().unwrap();
-    // `a` is `2 * (300 - id)`, but row 0's is 219, between rows 191's and 190's.
-    for id in 0..192 {
-        let a = if id == 0 { 219 } else { 2 * (300 - id) };
+    // `a` is `2 * (300 - id)`, but row 0's is 543, between rows 29's and 28's.
+    for id in 0..30 {
+        let a = if id == 0 { 543 } else { 2 * (300 - id) };
         tx.insert(&table, &[Value::Integer(id), Value::Integer(a)])
             .unwrap();
     }
-    // `a < 220` holds of ids 191 and 0, at the two ends: by id, in row id order.
+    // `a < 544` holds of ids 29 and 0, at the two ends: by id, in row id order.
     exec::note::take();
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 220")),
-        [0, 191]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 544")),
+        [0, 29]
     );
     assert_eq!(exec::note::take(), (2, 0), "by id");
-    // `a < 221` holds of 191, 0 and 190: a walk of the table, in row id order.
+    // `a < 545` holds of 29, 0 and 28: a walk of the table, in row id order.
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 221")),
-        [0, 190, 191]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 545")),
+        [0, 28, 29]
     );
-    assert_eq!(exec::note::take(), (0, 192), "a walk of the table");
-    // 191 and 190 alone, side by side: a walk of the two rows, in row id order.
+    assert_eq!(exec::note::take(), (0, 30), "a walk of the table");
+    // 29 and 28 alone, side by side: a walk of the two rows, in row id order.
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a IN (218, 220)")),
-        [190, 191]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a IN (542, 544)")),
+        [28, 29]
     );
     assert_eq!(exec::note::take(), (0, 2), "a walk of two rows");
     assert_eq!(
@@ -239,7 +240,7 @@ fn a_walk_reads_from_the_first_id_to_the_last() {
         let count = Cell::new(0);
         let mut given = Vec::new();
         let rows = counted(&tx, &table, ids[0], &count);
-        walk(rows, &ids, &table, |id, values| {
+        walk(&tx, rows, &ids, &table, |id, values| {
             given.push((id.unwrap(), values));
             Ok(ControlFlow::Continue(()))
         })
@@ -264,30 +265,35 @@ fn a_walk_reads_from_the_first_id_to_the_last() {
     let gone = row_ids[20];
     assert!(tx.delete(&table, gone).unwrap());
     let past = row_ids[49] + 1;
-    for ids in [
-        vec![row_ids[19], gone, row_ids[21]],
-        vec![row_ids[19], gone],
-        vec![row_ids[48], past],
+    for (ids, missed) in [
+        (vec![row_ids[19], gone, row_ids[21]], gone),
+        (vec![row_ids[19], gone], gone),
+        (vec![row_ids[48], past], past),
     ] {
         let rows = tx.rows(&table, ids[0]).unwrap();
-        let err = model_err(walk(rows, &ids, &table, |_, _| {
+        let err = model_err(walk(&tx, rows, &ids, &table, |_, _| {
             Ok(ControlFlow::Continue(()))
         }));
-        assert_no_row(err, &table);
+        assert_no_row(err, &tx, &table, missed);
     }
     // And read by its id.
-    assert_no_row(model_err(get(&tx, &table, gone)), &table);
-    assert_no_row(model_err(get(&tx, &table, past)), &table);
+    assert_no_row(model_err(get(&tx, &table, gone)), &tx, &table, gone);
+    assert_no_row(model_err(get(&tx, &table, past)), &tx, &table, past);
+    // Of many chunks, each error names its row's.
+    let of = |row| table.chunk_of(&tx, row).unwrap();
+    assert!(of(row_ids[0]) < of(gone) && of(gone) < of(past));
     assert_eq!(get(&tx, &table, row_ids[21]).unwrap(), [Value::Integer(21)]);
 }
 
-/// `err` is the `Malformed` of an id with no row, at the table's rows record, the key
-/// the layer makes from the layout `tables` documents.
+/// `err` is the `Malformed` of `row`, an id with no row, at the chunk that would hold it: the
+/// first whose key is the row's or above.
 #[track_caller]
-fn assert_no_row(err: tables::Error, table: &Table) {
+fn assert_no_row(err: tables::Error, tx: &Tx<Sim>, table: &Table, row: u64) {
     match err {
         tables::Error::Malformed { key, why } => {
-            assert_eq!(key, rows_key(table.id()));
+            let from = chunk_key(table.id(), row);
+            let mut above = tx.keys(from..=chunk_key(table.id(), u64::MAX));
+            assert_eq!(key, above.next().unwrap().unwrap());
             assert_eq!(why, "an index names a row the table does not have");
         }
         other => panic!("{other:?}"),
@@ -313,7 +319,7 @@ fn the_span_of_the_ids() {
     assert_eq!(span(&[12, 10, 11]).walked(1_000, f), 3 + f);
     assert_eq!(span(&[0, 999]).walked(1_000, f), 1_000);
     assert_eq!(span(&[0, u64::MAX]).walked(1_000, f), 1_000);
-    // One id is read by id (`64 < 65`), two side by side walked (`128 >= 66`), and a
+    // One id is read by id (`10 < 11`), two side by side walked (`20 >= 12`), and a
     // thousand of 100,000 in one run walked, spread read by id.
     assert!(by_id(1, span(&[7]).walked(100_000, f), f));
     assert!(!by_id(2, span(&[7, 8]).walked(100_000, f), f));
@@ -356,16 +362,16 @@ fn a_walk_bounded_by_its_ids() {
         assert!(tx.delete(&table, row_ids[k]).unwrap());
     }
     let cases: [(&str, (u64, u64)); 6] = [
-        // 100 ids in one run: a walk of the 100 (`6,400 >= 164`), as by the table's
-        // length; and 10 in one run, walked (`640 >= 74`) where by the table's length
-        // they were read by id (`640 < 998`).
+        // 100 ids in one run: a walk of the 100 (`1,000 >= 110`), as by the table's
+        // length; and 10 in one run, walked (`100 >= 20`) where by the table's length
+        // they were read by id (`100 < 998`).
         ("a < 10", (0, 100)),
         ("a = 3", (0, 10)),
-        // One id: by id (`64 < 65`).
+        // One id: by id (`10 < 11`).
         ("id = 700", (1, 0)),
-        // Ten ids spread over the table: by id (`640 < 998`, their span 901).
+        // Ten ids spread over the table: by id (`100 < 911`, their span 901).
         ("b = 7", (10, 0)),
-        // Four ids at the two ends: by id (`256 < 998`, their span the table).
+        // Four ids at the two ends: by id (`40 < 998`, their span the table).
         ("id IN (0, 1, 998, 999)", (4, 0)),
         // Ids 500 and 503, a gap of two deleted rows between: walked, two rows passed.
         ("id IN (500, 503)", (0, 2)),

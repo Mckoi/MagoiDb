@@ -684,7 +684,7 @@ mod tests {
     }
 
     /// The budget by the table's length (`docs/sql-heuristics-plan.md`, section 4): at
-    /// 1,000,000 rows `length / 90` by id, at 300,000 rows `length / 64`, the factor the
+    /// 1,000,000 rows `length / 25` by id, at 300,000 rows `length / 10`, the factor the
     /// executor gives up by.
     #[test]
     fn the_budget_by_the_length() {
@@ -692,15 +692,15 @@ mod tests {
         use crate::sql::plan::Tuning;
         use crate::sql::plan::choose::{by_id, factor};
         let at = |length: f64| by_id(Tuning::ALL, length);
-        assert!(expected(1e6, 1e6, 11_111.0, 1e6, at(1e6)).1);
-        assert!(!expected(1e6, 1e6, 11_112.0, 1e6, at(1e6)).1);
-        assert!(expected(3e5, 3e5, 4_687.0, 3e5, at(3e5)).1);
-        assert!(!expected(3e5, 3e5, 4_688.0, 3e5, at(3e5)).1);
+        assert!(expected(1e6, 1e6, 39_999.0, 1e6, at(1e6)).1);
+        assert!(!expected(1e6, 1e6, 40_000.0, 1e6, at(1e6)).1);
+        assert!(expected(3e5, 3e5, 29_999.0, 3e5, at(3e5)).1);
+        assert!(!expected(3e5, 3e5, 30_000.0, 3e5, at(3e5)).1);
         // Between the measured lengths the price rounded, as the executor's factor is:
-        // 100.7 at 2,000,000 rows, 101 (19,802 rows by id at 100.7 would be within).
-        assert!(expected(2e6, 2e6, 19_801.0, 2e6, at(2e6)).1);
-        assert!(!expected(2e6, 2e6, 19_802.0, 2e6, at(2e6)).1);
-        assert_eq!((factor(1_000_000), factor(300_000)), (90, 64));
-        assert_eq!((factor(2_000_000), at(2e6)), (101, 101.0));
+        // 28.2 at 2,000,000 rows, 28 (71,428 rows by id at 28.2 would be past it).
+        assert!(expected(2e6, 2e6, 71_428.0, 2e6, at(2e6)).1);
+        assert!(!expected(2e6, 2e6, 71_429.0, 2e6, at(2e6)).1);
+        assert_eq!((factor(1_000_000), factor(300_000)), (25, 10));
+        assert_eq!((factor(2_000_000), at(2e6)), (28, 28.0));
     }
 }

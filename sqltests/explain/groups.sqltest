@@ -185,8 +185,9 @@ test a-grouping-in-its-keys-order {
 # Counts and ends read from an index, and groupings an index could read by hops
 # (docs/sql-new-reads-plan.md, sections 9 and 10): `select/aggregates.sqltest`'s and
 # `select/group-by.sqltest`'s statements, as chosen; an end with a filter left and its budget;
-# the hops on trial, not analysed, their budget a group or two; after a point, the grouping
-# read in its keys' order; in `nocase`, the map.
+# the hops on trial, not analysed, their budget two or three groups; after a point, the grouping
+# read in its keys' order; in `nocase`, whose index no hop takes, the same with a `LIMIT` and
+# the map without.
 setup ends {
     CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, c INTEGER, r REAL);
     CREATE INDEX e_a ON e (a);
@@ -257,7 +258,7 @@ test a-grouping-by-hops {
     @rows ordered {
         'limit 3'
         '  group by g, by hops of index h_gs'
-        '    gives up after: 1 groups, then: its rows'
+        '    gives up after: 2 groups, then: its rows'
         '    aggregates: count(*), min(s), max(s)'
         '    scan h'
         '      columns: g, s'
@@ -294,8 +295,21 @@ test a-grouping-by-hops {
         'limit 2'
         '  group by n COLLATE nocase'
         '    aggregates: count(*)'
-        '    scan h'
+        '    search h'
+        '      index h_n: all'
+        '      ids: index order'
         '      columns: n'
+        '      gives up after: 84 rows, then:'
+        '        scan h'
+        'output: n TEXT = n, "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT n, count(*) FROM h GROUP BY n;
+    @columns plan TEXT
+    @rows ordered {
+        'group by n COLLATE nocase'
+        '  aggregates: count(*)'
+        '  scan h'
+        '    columns: n'
         'output: n TEXT = n, "count(*)" INTEGER = count(*)'
     }
 }

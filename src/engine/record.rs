@@ -104,8 +104,12 @@ impl<'a, S: BlockStore> Record<'a, S> {
     }
 
     /// Moves on to the next record in key order, at position 0, and returns whether there
-    /// is one. If not, the handle stays as it was, as it does if a read fails. A model's
-    /// handle may leave out keys it reserves, as its [`keys`](super::Snapshot::keys) does.
+    /// is one. If not, the handle stays as it was, as it does if a read fails.
+    ///
+    /// The models of this crate leave out the keys they reserve here too, as their
+    /// [`keys`](super::Snapshot::keys) does. A model written outside it cannot: a handle it
+    /// gives goes on through every record of the tree, whatever its `keys` leaves out, so its
+    /// caller looks at each [`key`](Self::key) and stops at one the model reserves.
     ///
     /// It goes on along the handle's path in the tree, so going through many records this
     /// way reads each branch and leaf once, where opening each reads the way to it from

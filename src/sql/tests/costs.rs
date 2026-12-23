@@ -25,8 +25,13 @@ use std::ops::Bound;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::engine::{Engine, LocalConfig, LocalConnector, StopFlag, StopReason, TreeCaps};
-use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
+use crate::engine::{
+    BlockStore, Engine, LocalConfig, LocalConnector, Partition, StopFlag, StopReason, TreeCaps,
+};
+use crate::model::tables::{
+    self, CHUNK_MAX, Collations, Column, Db, Index, TableDef, Tables, Type, Value,
+};
+use crate::partition::Registry;
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
 use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, NewReads, Pick, Reads, Tuning};
@@ -34,6 +39,21 @@ use crate::sql::{self, Params};
 
 /// The rounds each statement is run in.
 const ROUNDS: usize = 3;
+
+/// The model's registry, whose merges cut a table's rows at a leaf, as outside the tests.
+fn leaf_registry<S: BlockStore + 'static>() -> Registry<S> {
+    let mut registry = crate::model::registry();
+    Tables::new(Collations::new())
+        .with_chunk_max(CHUNK_MAX)
+        .register(&mut registry);
+    registry
+}
+
+/// A handle that cuts a table's rows at a leaf, as outside the tests: what is measured here
+/// is of chunks of the size clients have.
+fn leaf_chunks(partition: &Partition<LocalConnector>) -> Db<LocalConnector> {
+    Db::new(partition).unwrap().with_chunk_max(CHUNK_MAX)
+}
 
 /// A column of INTEGERs.
 fn int(name: &str) -> Column {
@@ -381,7 +401,7 @@ fn sql_costs_part_two() {
         let dir = root.join(format!("sql-costs-two-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = LocalConfig {
-            registry: crate::model::registry(),
+            registry: leaf_registry(),
             ..LocalConfig::single()
         };
         let engine = Engine::local(&dir, config).unwrap();
@@ -389,7 +409,7 @@ fn sql_costs_part_two() {
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .unwrap();
         let partition = engine.partition("bench").unwrap();
-        let db = Db::new(&partition).unwrap();
+        let db = leaf_chunks(&partition);
         let started = Instant::now();
         load(&db, n);
         println!();
@@ -718,7 +738,7 @@ fn sql_costs_part_three() {
         let dir = root.join(format!("sql-costs-three-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = LocalConfig {
-            registry: crate::model::registry(),
+            registry: leaf_registry(),
             ..LocalConfig::single()
         };
         let engine = Engine::local(&dir, config).unwrap();
@@ -726,7 +746,7 @@ fn sql_costs_part_three() {
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .unwrap();
         let partition = engine.partition("bench").unwrap();
-        let db = Db::new(&partition).unwrap();
+        let db = leaf_chunks(&partition);
         let started = Instant::now();
         load_three(&db, n);
         println!();
@@ -999,7 +1019,7 @@ fn sql_costs_part_four() {
             let dir = root.join(format!("sql-costs-four-{}-{n}-{ratio}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let config = LocalConfig {
-                registry: crate::model::registry(),
+                registry: leaf_registry(),
                 ..LocalConfig::single()
             };
             let engine = Engine::local(&dir, config).unwrap();
@@ -1007,7 +1027,7 @@ fn sql_costs_part_four() {
                 .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
                 .unwrap();
             let partition = engine.partition("bench").unwrap();
-            let db = Db::new(&partition).unwrap();
+            let db = leaf_chunks(&partition);
             let started = Instant::now();
             load_four(&db, n, ratio);
             println!();
@@ -1385,7 +1405,7 @@ fn system_five(name: &str) -> (std::path::PathBuf, Engine, Db<LocalConnector>) {
     let dir = root.join(format!("sql-costs-five-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let config = LocalConfig {
-        registry: crate::model::registry(),
+        registry: leaf_registry(),
         ..LocalConfig::single()
     };
     let engine = Engine::local(&dir, config).unwrap();
@@ -1393,7 +1413,7 @@ fn system_five(name: &str) -> (std::path::PathBuf, Engine, Db<LocalConnector>) {
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .unwrap();
     let partition = engine.partition("bench").unwrap();
-    let db = Db::new(&partition).unwrap();
+    let db = leaf_chunks(&partition);
     (dir, engine, db)
 }
 
@@ -2374,7 +2394,7 @@ fn system_six(name: &str) -> (std::path::PathBuf, Engine, tables::Db<LocalConnec
     let dir = root.join(format!("sql-costs-six-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let config = LocalConfig {
-        registry: crate::model::registry(),
+        registry: leaf_registry(),
         ..LocalConfig::single()
     };
     let engine = Engine::local(&dir, config).unwrap();
@@ -2382,7 +2402,7 @@ fn system_six(name: &str) -> (std::path::PathBuf, Engine, tables::Db<LocalConnec
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .unwrap();
     let partition = engine.partition("bench").unwrap();
-    let db = Db::new(&partition).unwrap();
+    let db = leaf_chunks(&partition);
     (dir, engine, db)
 }
 
@@ -2439,7 +2459,7 @@ fn one_table_six() -> Vec<WaySix> {
 }
 
 /// The ways of a join of two tables in part six: as chosen, before, section 4 off (a row by
-/// id and a lookup's row priced at 64 at every length), and in each order with its reads
+/// id and a lookup's row priced at `WALK_FACTOR` at every length), and in each order with its reads
 /// chosen and with lookups.
 fn two_tables_six() -> Vec<WaySix> {
     let mut ways = vec![

@@ -4,7 +4,7 @@
 # the first of the index's columns after the fixed ones; and an index picked for the
 # order alone when the WHERE names none. Each statement gives the rows a sort would,
 # its keys unique among the rows where a LIMIT cuts, since rows that tie come in no
-# promised order. A small table is always sorted (the budget, n / 64 rows read by id,
+# promised order. A small table is always sorted (the budget, n / 10 rows read by id,
 # is less than the rows wanted), so the last test grows one past it. A script cannot
 # see the plan, so these hold the rows alone; the plans are pinned by the Rust tests of
 # `src/sql/tests/held.rs`.
@@ -229,8 +229,9 @@ test a-limit-alone-through-an-index {
     }
 }
 
-# 512 rows, so that the index path reads up to 8 rows by id before it gives up: a
-# filter that keeps a row early stops the read; one that keeps none gives up and sorts.
+# 512 rows, so that the index path is taken, giving up after 12 rows, or 32 with a filter
+# left: with none the read stops at its limit; one that keeps its rows late, or none, gives
+# up and sorts.
 test a-table-large-enough-for-the-index-path {
     CREATE TABLE g (a INTEGER, b INTEGER, c INTEGER);
     CREATE INDEX g_a_b ON g (a, b);

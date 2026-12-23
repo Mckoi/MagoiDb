@@ -7,7 +7,7 @@ use super::support::{conflict, model_err, serialization, setup_tables};
 use crate::engine::CommitRejection;
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::{
-    Column, Error, Index, LOG, STAMP, TableDef, Type, Value, index_key, rows_key,
+    Column, Error, Index, LOG, STAMP, TableDef, Type, Value, index_key, rows_keys,
 };
 use crate::model::{self, Entry};
 use crate::test_support::rk;
@@ -193,10 +193,10 @@ fn a_key_the_log_does_not_cover_is_refused() {
     tx.forget_row(&t, row);
     assert!(matches!(
         model_err(tx.commit()),
-        Error::Uncovered(key) if key == rows_key(t.id())
+        Error::Uncovered(key) if rows_keys(t.id()).contains(&key)
     ));
     // A large value whose row's entry is left out is uncovered too: its `Large` entry
-    // stays, so the large key is covered and the rows record is not.
+    // stays, so the large key is covered and the row's chunk is not.
     let mut tx = db.begin().unwrap();
     let row = tx
         .insert(&t, &[Value::Integer(1), Value::blob(vec![1; 300])])
@@ -204,7 +204,7 @@ fn a_key_the_log_does_not_cover_is_refused() {
     tx.forget_row(&t, row);
     let err = model_err(tx.commit());
     assert!(
-        matches!(err, Error::Uncovered(key) if key == rows_key(t.id())),
+        matches!(err, Error::Uncovered(key) if rows_keys(t.id()).contains(&key)),
         "{err:?}"
     );
     // An edit past the handle.

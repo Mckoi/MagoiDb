@@ -54,11 +54,11 @@ use super::index::{IndexEntries, IndexRows, Ix, Probes};
 use super::lease::{self, Cache, LEASE_IDS};
 use super::schema::{Collations, Column, Index, Schema, TableDef};
 use super::stats::{self, Statistics};
-use super::store::{self, NO_LARGE, Shape, Stored};
+use super::store::{self, DEFAULT_CHUNK_MAX, NO_LARGE, Shape, Stored};
 use super::value::{Cell, StoredAt, StoredBlob};
 use super::{
     CATALOG, Chosen, Error, INDEX_NAMES, KIND, LOG, MAX_INDEXED, SCHEMA_CHANGES, STAMP, TABLE_IDS,
-    Table, Value, catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key,
+    Table, Value, catalog, index_key, index_keys, large_key, rows_keys, schema_key, sequence_key,
     stats_key, stored, table_keys,
 };
 
@@ -184,8 +184,8 @@ impl Entry for LogEntry {
     }
 }
 
-/// The keys a log covers: some one by one, and the whole key range of each dropped
-/// table.
+/// The keys a log covers: some one by one, and whole ranges: a dropped table's keys, a
+/// table's indexes, and the chunks of a table with a row's entry.
 #[derive(Debug, Default)]
 pub(crate) struct Covered {
     keys: BTreeSet<RecordKey>,
@@ -197,6 +197,8 @@ impl Covered {
     pub(crate) fn of(entries: &[LogEntry]) -> Self {
         let mut covered = Covered::default();
         covered.keys.extend([STAMP, LOG]);
+        // The tables with a row's entry: one range each, however many rows it has.
+        let mut rows = BTreeSet::new();
         for entry in entries {
             match *entry {
                 LogEntry::Lease { table, .. } => {
@@ -231,7 +233,9 @@ impl Covered {
                     covered.ranges.push(index_keys(table));
                 }
                 LogEntry::Row { table, .. } => {
-                    covered.keys.insert(rows_key(table));
+                    if rows.insert(table) {
+                        covered.ranges.push(rows_keys(table));
+                    }
                 }
                 LogEntry::Large { table, column, row } => {
                     covered.keys.insert(large_key(table, column, row));
@@ -307,6 +311,8 @@ pub struct Db<C: Connector = LocalConnector> {
     shared: Arc<Shared>,
     lease_size: u64,
     probe_cache: bool,
+    /// The most bytes of a chunk of rows its transactions leave with more than one row.
+    chunk_max: usize,
 }
 
 struct Shared {
@@ -321,6 +327,7 @@ impl<C: Connector> Clone for Db<C> {
             shared: Arc::clone(&self.shared),
             lease_size: self.lease_size,
             probe_cache: self.probe_cache,
+            chunk_max: self.chunk_max,
         }
     }
 }
@@ -356,6 +363,7 @@ impl<C: Connector> Db<C> {
             }),
             lease_size: LEASE_IDS,
             probe_cache: false,
+            chunk_max: DEFAULT_CHUNK_MAX,
         })
     }
 
@@ -379,6 +387,16 @@ impl<C: Connector> Db<C> {
     pub(crate) fn with_lease_size(self, n: u64) -> Self {
         Self {
             lease_size: n.max(1),
+            ..self
+        }
+    }
+
+    /// The same handle, whose transactions cut a chunk of rows of more than `bytes`, for the
+    /// tests: `CHUNK_MAX`, outside them the limit there is, where a test is to have it.
+    #[cfg(test)]
+    pub(crate) fn with_chunk_max(self, bytes: usize) -> Self {
+        Self {
+            chunk_max: bytes,
             ..self
         }
     }
@@ -642,7 +660,7 @@ impl<C: Connector> Tx<C> {
     /// its handle: the records that creating the table and inserting each row would
     /// build, written whole, with no search, and the same log. For loading a new table
     /// in bulk, such as the load tool's (inserts one by one into indexes that read rows
-    /// cost a search of the rows record at each comparison). The rows and the index
+    /// cost a read of a row at each comparison). The rows and the index
     /// keys are held in memory until the call ends.
     ///
     /// Everything is checked before anything is edited, and refused as
@@ -661,10 +679,10 @@ impl<C: Connector> Tx<C> {
         }
         catalog::check_index_names(&self.tx, def.indexes.iter().map(Index::name))?;
         // The table's id is given out by the first edit; nothing below depends on it.
-        let shape = schema.shape(0);
+        let shape = schema.shape(0).cutting_at(self.db.chunk_max);
         let indexes = Ix::all(0, &schema, collations)?;
         let storable = Storable::of(&schema, self.db.partition());
-        let mut entries = Vec::new();
+        let mut chunks = shape.new_chunks();
         let mut large = Vec::new();
         let mut keys: Vec<Vec<(Vec<Value>, u64)>> = indexes.iter().map(|_| Vec::new()).collect();
         let mut n = 0u64;
@@ -674,7 +692,7 @@ impl<C: Connector> Tx<C> {
             let values = schema.expand(&values);
             storable.check(&schema, values.iter().enumerate())?;
             let (entry, went_large) = shape.new_entry(n, &values)?;
-            entries.extend_from_slice(&entry);
+            chunks.push(n, &entry);
             large.extend(went_large.into_iter().map(|p| (n, p, values[p].clone())));
             for (ix, keys) in indexes.iter().zip(&mut keys) {
                 keys.push((ix.key_of(&values), n));
@@ -689,9 +707,7 @@ impl<C: Connector> Tx<C> {
         let id = self.steps(|tx| {
             let id = catalog::create(tx, &schema)?;
             count_schema_change(tx, first)?;
-            for piece in entries.chunks(LOAD_PIECE) {
-                tx.append(rows_key(id), piece)?;
-            }
+            chunks.write(tx, id)?;
             for (row, p, value) in &large {
                 put_large(tx, large_key(id, schema.id_of(*p), *row), value)?;
             }
@@ -1355,19 +1371,20 @@ impl<C: Connector> Tx<C> {
                 keys.push(key_at(&self.tx, shape, *row, &old.cells, ix)?);
             }
         }
-        let result =
-            self.steps(|tx| {
-                let mut removed = Vec::with_capacity(rows.len());
-                for (j, (row, _)) in rows.iter().enumerate() {
-                    for (k, ix) in indexes.iter().enumerate() {
-                        ix.take_out(tx, shape, *row, &keys[j * indexes.len() + k])?;
-                    }
-                    removed.push(shape.remove(tx, *row)?.ok_or_else(|| {
-                        Error::malformed(rows_key(table.id), "a row read and gone")
-                    })?);
+        let result = self.steps(|tx| {
+            let mut removed = Vec::with_capacity(rows.len());
+            for (j, (row, _)) in rows.iter().enumerate() {
+                for (k, ix) in indexes.iter().enumerate() {
+                    ix.take_out(tx, shape, *row, &keys[j * indexes.len() + k])?;
                 }
-                Ok(removed)
-            });
+                let Some(gone) = shape.remove(tx, *row)? else {
+                    let key = shape.chunk_of(tx, *row)?;
+                    return Err(Error::malformed(key, "a row read and gone"));
+                };
+                removed.push(gone);
+            }
+            Ok(removed)
+        });
         let ids: Vec<u64> = rows.iter().map(|(row, _)| *row).collect();
         self.forget_rows(table, &ids);
         let result = result?;
@@ -1489,6 +1506,22 @@ impl<C: Connector> Tx<C> {
     #[cfg(test)]
     pub(crate) fn probes(&self) -> Option<&Probes> {
         self.probes.as_deref()
+    }
+
+    /// Takes `row` away and leaves every index's entry of it: damage, for the tests.
+    #[cfg(test)]
+    pub(crate) fn lose_row(&mut self, table: &Table, row: u64) {
+        let lost = table.shape().erase(&mut self.tx, row).unwrap();
+        assert!(lost.is_some(), "row {row} is not there to lose");
+    }
+
+    /// Gives `row` the cells of the row `other` and leaves every index as it was: damage, for
+    /// the tests.
+    #[cfg(test)]
+    pub(crate) fn overwrite_row(&mut self, table: &Table, row: u64, other: u64) {
+        let shape = table.shape();
+        let stored = shape.get(&self.tx, other).unwrap().expect("a row to copy");
+        shape.write(&mut self.tx, row, &stored).unwrap();
     }
 
     /// The row's values, each large value read whole, with this transaction's changes.
@@ -1690,7 +1723,7 @@ impl<C: Connector> Tx<C> {
     fn open(&self, table: &Table) -> Result<Shape, engine::Error> {
         self.alive()?;
         self.opened.check(&self.tx, table)?;
-        Ok(table.shape())
+        Ok(table.shape().cutting_at(self.db.chunk_max))
     }
 
     fn is_created(&self, table: u32) -> bool {

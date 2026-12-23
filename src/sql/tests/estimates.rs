@@ -2,7 +2,7 @@
 //! function (section 4), the estimate a plan holds, each row of section 5's tables, which
 //! blocks are estimated (section 3), an estimate equal to any other, and `EXPLAIN
 //! ESTIMATE`'s lines (section 8). The numbers are worked out by hand from the plan's rules
-//! and the constants (`SEARCH` 100, `BY_ID` 64, a value a tenth of a table's rows), and,
+//! and the constants (`SEARCH` 100, `BY_ID` 10, a value a tenth of a table's rows), and,
 //! where the heuristics plan's sections are on (the default choices), a search by the
 //! table's length (`SEARCH_BY_LENGTH`, 11 on a table of up to 1,000 rows).
 
@@ -110,28 +110,32 @@ fn one_table() {
     // A point of `age`, a column of 10,000 values: 10 rows, a search and 10 by id.
     let (read, block) = at("SELECT * FROM users WHERE age = 30");
     assert_eq!((read.rows, read.word), (10.0, Word::Guessed));
-    assert_estimate(block, 10.0, 740.0);
+    assert_estimate(block, 10.0, 200.0);
     // A unique key: one row a range.
     let (read, block) = at("SELECT * FROM users WHERE id = 5");
     assert_eq!((read.rows, read.word), (1.0, Word::Unique));
-    assert_estimate(block, 1.0, 164.0);
+    assert_estimate(block, 1.0, 110.0);
     // Three points: three searches, 30 rows.
     let (read, block) = at("SELECT * FROM users WHERE age IN (1, 2, 3)");
     assert!((read.rows - 30.0).abs() < 1e-9, "{read:?}");
-    assert_estimate(block, 30.0, 2_220.0);
-    // A range of a sixteenth: 6,250 rows, read for no more than the table's length.
+    assert_estimate(block, 30.0, 600.0);
+    // A range of a sixteenth: 6,250 rows.
     let (read, block) = at("SELECT * FROM users WHERE age BETWEEN 1 AND 5");
     assert_eq!(read.rows, 6_250.0);
-    assert_estimate(block, 6_250.0, 100_100.0);
+    assert_estimate(block, 6_250.0, 62_600.0);
+    // One of a quarter: 25,000 rows, read for no more than the table's length.
+    let (read, block) = at("SELECT * FROM users WHERE age > 1");
+    assert_eq!(read.rows, 25_000.0);
+    assert_estimate(block, 25_000.0, 100_100.0);
     // A conjunct left in the filter keeps its share of the rows read.
     let (read, block) = at("SELECT * FROM users WHERE age = 30 AND city = 'x'");
     assert_eq!(read.rows, 10.0);
-    assert_estimate(block, 0.001, 740.0);
+    assert_estimate(block, 0.001, 200.0);
     // `k = 30` copied to `age = 30` through `age = k`: the copy is read, the condition and
     // its copy count once, and the equality of one table's columns keeps a half.
     let (read, block) = at("SELECT * FROM users WHERE age = k AND k = 30");
     assert_eq!(read.rows, 10.0);
-    assert_estimate(block, 5.0, 740.0);
+    assert_estimate(block, 5.0, 200.0);
     // An index that answers nothing it is read for: `a IN ()` reads nothing.
     let (read, block) = at("SELECT * FROM users WHERE age IN ()");
     assert_eq!(read.rows, 0.0);
@@ -183,7 +187,7 @@ fn the_tail() {
     // A `LIMIT` with no sort key stops early: 15 rows of 100,000 read.
     assert_estimate(at("SELECT * FROM users LIMIT 10 OFFSET 5"), 10.0, 15.0);
     assert_estimate(at("SELECT * FROM users LIMIT 10 OFFSET 99995"), 5.0, scan);
-    assert_estimate(at("SELECT * FROM users WHERE age = 30 LIMIT 2"), 2.0, 148.0);
+    assert_estimate(at("SELECT * FROM users WHERE age = 30 LIMIT 2"), 2.0, 40.0);
     // A sort, and a grouping, read every row first.
     assert_estimate(at("SELECT * FROM users ORDER BY city LIMIT 10"), 10.0, scan);
     assert_estimate(at("SELECT age FROM users GROUP BY age LIMIT 5"), 5.0, scan);
@@ -207,11 +211,11 @@ fn a_join() {
     else {
         panic!("not a join");
     };
-    assert_estimate(estimate.estimate(), 5.0, 2_060.0);
+    assert_estimate(estimate.estimate(), 5.0, 1_250.0);
     let first = steps[0].estimate;
     assert_eq!(
         (first.outer, first.read, first.kept, first.cost, first.each),
-        (1.0, 10.0, 10.0, 740.0, false)
+        (1.0, 10.0, 10.0, 200.0, false)
     );
     // An order's user is one of 100,000: half a row a lookup.
     let second = steps[1].estimate;
@@ -223,7 +227,7 @@ fn a_join() {
             second.cost,
             second.each
         ),
-        (10.0, 0.5, 0.5, 1_320.0, true)
+        (10.0, 0.5, 0.5, 1_050.0, true)
     );
     // The reads a test gives are costed as given.
     let lookups = Choices {
@@ -427,7 +431,7 @@ fn an_estimate_equals_any_other() {
     assert!(
         format!("{large:?}").ends_with(
             "estimate: Note(Gathered { rows: 10.0, word: Guessed }, \
-             Estimate { rows: 10.0, cost: 740.0, values: 10.0, once: 0.0 }) }"
+             Estimate { rows: 10.0, cost: 200.0, values: 10.0, once: 0.0 }) }"
         ),
         "{large:?}"
     );
@@ -473,11 +477,11 @@ fn explain_estimate_lines() {
             "  search users AS u",
             "    index users_age: age = 30",
             "    ids: sorted",
-            "    estimate: 10 rows read (guessed), 10 kept, cost 740",
+            "    estimate: 10 rows read (guessed), 10 kept, cost 200",
             "  lookup orders AS o",
             "    index orders_user, for each outer row: user_id = u.id",
-            "    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 1320",
-            "  estimate: 5 rows, cost 2060",
+            "    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 1050",
+            "  estimate: 5 rows, cost 1250",
             "output: id INTEGER = u.id, name TEXT = u.name, age INTEGER = u.age, \
              city TEXT = u.city, k INTEGER = u.k, id INTEGER = o.id, \
              user_id INTEGER = o.user_id, total INTEGER = o.total, at INTEGER = o.at",
@@ -510,7 +514,7 @@ fn explain_estimate_lines() {
         [
             "search users",
             "  index users_pkey: id = 5",
-            "  estimate: 1 rows read (unique), 1 kept, cost 164",
+            "  estimate: 1 rows read (unique), 1 kept, cost 110",
             "output: id INTEGER = id",
         ]
     );
@@ -667,11 +671,11 @@ fn the_guides_example_priced_by_default() {
             "  search users AS u",
             "    index users_age: age = 30",
             "    ids: sorted",
-            "    estimate: 10 rows read (guessed), 10 kept, cost 716",
+            "    estimate: 10 rows read (guessed), 10 kept, cost 176",
             "  lookup orders AS o",
             "    index orders_user, for each outer row: user_id = u.id",
-            "    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 858",
-            "  estimate: 5 rows, cost 1574",
+            "    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 588",
+            "  estimate: 5 rows, cost 764",
         ]
     );
 }
@@ -794,11 +798,10 @@ fn a_set_sized_by_its_estimate() {
     let (read, block) = one(&estimated(&tx, text, &given));
     assert_eq!(read.rows, 100_000.0);
     assert_estimate(block, 200.0, 100_200.0);
-    // A row set by its rows, 200: as 200 ranges of `users_age`, its rows read no more than
-    // the table's length.
+    // A row set by its rows, 200: as 200 ranges of `users_age`, 10 rows each.
     let text = "SELECT * FROM users WHERE (k, age) IN (SELECT id, g FROM big)";
     let (_, block) = one(&estimated(&tx, text, &given));
-    assert_estimate(block, 2_000.0, 200.0 * SEARCH + 100_000.0 + 200.0);
+    assert_estimate(block, 2_000.0, 200.0 * SEARCH + 2_000.0 * BY_ID + 200.0);
     // The read opens: the set's real size, 20 values, decides by the rule of the set, and
     // `users` (4 rows) is scanned.
     note::take();
@@ -922,24 +925,24 @@ fn what_a_subquery_costs_where_it_is_evaluated() {
 fn an_order_chosen_with_a_subquery_in_mind() {
     let (_c, _magoi, tx) = costed_tables("sql_estimates_order");
     let names = |text: &str| -> Vec<String> {
-        let Node::Join { steps, .. } = plan_with(&tx, text, &lengths(&[1_000, 10])).0 else {
+        let Node::Join { steps, .. } = plan_with(&tx, text, &lengths(&[300, 10])).0 else {
             panic!("not a join: {text}");
         };
         steps.iter().map(|s| s.source.name().to_string()).collect()
     };
-    // `a` first costs 22,510 with the run, 2,510 without; `b` first and `a` looked up
-    // 9,410 and 7,410: the run decides.
+    // `a` first costs 6,760 with the run, 760 without; `b` first and `a` looked up 4,010,
+    // and 1,010 without: the run decides.
     let correlated =
         "SELECT * FROM a JOIN b ON b.x = a.x WHERE EXISTS (SELECT 1 FROM w WHERE w.g = a.v)";
     assert_eq!(names(correlated), ["b", "a"]);
     let uncorrelated =
         "SELECT * FROM a JOIN b ON b.x = a.x WHERE EXISTS (SELECT 1 FROM w WHERE w.g = 3)";
     assert_eq!(names(uncorrelated), ["a", "b"]);
-    // The uncorrelated run is in the block's estimate, once: 2,510 and 20.
-    let Node::Join { estimate, .. } = estimated(&tx, uncorrelated, &lengths(&[1_000, 10])) else {
+    // The uncorrelated run is in the block's estimate, once: 760 and 20.
+    let Node::Join { estimate, .. } = estimated(&tx, uncorrelated, &lengths(&[300, 10])) else {
         panic!("not a join");
     };
-    assert_eq!(estimate.estimate().cost, 2_510.0 + 20.0);
+    assert_eq!(estimate.estimate().cost, 760.0 + 20.0);
     // A select item that runs a correlated subquery: a run for each row given, a
     // `count(*)` over a scan of `w`, 200, for each of `a`'s 1,000.
     let text = "SELECT (SELECT count(*) FROM w WHERE w.g = a.v) FROM a";
