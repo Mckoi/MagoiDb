@@ -276,6 +276,12 @@ impl SealedBlock {
         self.codec
     }
 
+    /// The bytes its allocations take in its chunks, before compression.
+    pub(crate) fn stored_bytes(&self) -> u64 {
+        let chunks = self.rows.iter().map(|row| u64::from(row.raw));
+        chunks.map(|raw| raw.saturating_sub(chunk::PER_CHUNK)).sum()
+    }
+
     /// The chunk that would hold `local`: the last whose first id is not above it.
     pub(crate) fn find(&self, local: u64) -> Option<ChunkRow> {
         let n = self.rows.partition_point(|row| row.first <= local);

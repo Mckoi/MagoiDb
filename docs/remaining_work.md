@@ -642,6 +642,16 @@ to 300; `MET_SHARE` is a half, from a quarter; and `repack` is left unbuilt. The
 slower by more than 2%. The other choices were three, which showed no cost in stack in steps of 64 KiB, or
 no limit, with 640 KiB in place of 448 as what `depth` holds.
 
+**The assumptions of `docs/reclaim-space-plan.md`**, written on 23 December 2026: sixteen, each with its
+other choice, **all confirmed by the user the same day**, after two reviews. The ones that decide most:
+- 4 and 14, the user's own: every version is kept until an administrator sets a window, and blocks no
+  version ever used are cleared by default;
+- 2 and 3: unfinished work is protected for 24 hours, and refused after that;
+- 1 and 16: sealed files are rewritten under the same block ids, and partitions are put in groups that
+  share no block file.
+
+The plan is not built; the build waits for the user's word.
+
 **The assumptions of `docs/sql-from-rows-plan.md`**, written on 22 December 2026: ten, each with its
 other choice, **all confirmed by the user as written the same day**. The ones that decide most: only
 where the block around runs once (2); a `LIMIT` alone gives its rows as they come, for every statement
@@ -1213,6 +1223,15 @@ section it comes from. An item several plans list is written once.
 
 ### Storage, space and the tree
 
+- **Reclaiming space has a plan**, `docs/reclaim-space-plan.md` (23 December 2026), whose sixteen assumptions the
+  user confirmed. Steps 1 and 2 of its 8 steps are built, and nothing is deleted yet. It takes up
+  the next entry but for the records of dropped tables and columns, and leaves the partitions' old entries
+  uncut.
+- **The sweeper on a tree much larger than its cache** has not been measured (`docs/reclaim-space-plan.md`, step 2's
+  numbers). It reads the branches of the older version again there.
+- **A failure of the JavaScript library's tests seen once** (23 December 2026). One file of 12 tests failed as a whole,
+  `server/statements` or `unit/script-commit`, in the first run after `magoidb-server` was built. Its output was not
+  kept. Nine whole runs and 90 runs of those two files passed after it.
 - **Reclaiming space** (B-tree plan, section 13; block-services, section 15; partition, section
   18; table model, section 16; schema change, section 14). Nothing is freed, so the store only
   grows. It means deciding which versions are kept (the commit log defines the roots) and freeing

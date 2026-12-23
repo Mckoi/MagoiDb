@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::wire::partition::MAX_DETAIL;
-use crate::wire::{HEADER_LEN, MAX_FRAME, decode_frame, encode_frame};
+use crate::wire::sweep::{Checked, GroupSpace, Marked, PartitionSpace, Space};
+use crate::wire::{HEADER_LEN, MAX_FRAME, NO_GROUP, decode_frame, encode_frame};
 
 /// One of every message, with fields that are not all zero.
 fn disk_messages() -> Vec<Message> {
@@ -111,6 +112,59 @@ fn disk_messages() -> Vec<Message> {
     out
 }
 
+/// One of each message of the sweeper.
+fn every_sweep() -> Vec<Sweep> {
+    let group = GroupSpace {
+        group: 2,
+        line: 3,
+        live: 4,
+        old: 5,
+        unfinished: 6,
+        dead: 7,
+        looked_at: Some(Time(8)),
+        held_by: Some("a partition".to_string()),
+        stopped: None,
+    };
+    vec![
+        Sweep::Mark {
+            partition_id: 1,
+            name: "p".to_string(),
+        },
+        Sweep::Marked(Marked {
+            through: 1,
+            head: 2,
+            version: 3,
+            line: 4,
+        }),
+        Sweep::GetUsed {
+            partition_id: 1,
+            from: u128::MAX,
+        },
+        Sweep::Used {
+            used: vec![(1 << 100, 5), (2 << 100, 6)],
+            done: true,
+        },
+        Sweep::Check { partition_id: 1 },
+        Sweep::Checked(Checked {
+            version: 1,
+            missing: Some(7),
+            bytes: 9,
+        }),
+        Sweep::Failed("why".to_string()),
+        Sweep::GetSpace { fresh: true },
+        Sweep::Space(Space {
+            groups: vec![group, GroupSpace::default()],
+            partitions: vec![PartitionSpace {
+                name: "p".to_string(),
+                group: 2,
+                head: 5,
+                marked: 4,
+                live: 3,
+            }],
+        }),
+    ]
+}
+
 fn every_message() -> Vec<Message> {
     let servers = vec![NodeId(3), NodeId(u64::MAX), NodeId(0)];
     let mut out = vec![
@@ -126,10 +180,12 @@ fn every_message() -> Vec<Message> {
         Message::NextBlock {
             full: None,
             failed: None,
+            group: NO_GROUP,
         },
         Message::NextBlock {
             full: Some(9),
             failed: Some(u64::MAX),
+            group: NO_GROUP,
         },
         Message::BlockAssigned {
             block_id: 5,
@@ -158,17 +214,22 @@ fn every_message() -> Vec<Message> {
         Message::ServerRegistered { existing_below: 12 },
         Message::Heartbeat,
         Message::Reregister,
-        Message::NewBlock { block_id: 12 },
+        Message::NewBlock {
+            block_id: 12,
+            group: NO_GROUP,
+        },
         Message::Ok,
         Message::WriteTo {
             alloc_id: u128::MAX - 1,
             checksum: 0x1234_5678,
             bytes: b"some bytes".to_vec(),
+            group: NO_GROUP,
         },
         Message::WriteTo {
             alloc_id: 0,
             checksum: 0,
             bytes: Vec::new(),
+            group: NO_GROUP,
         },
         Message::Written { full: false },
         Message::Written { full: true },
@@ -311,6 +372,11 @@ fn every_message() -> Vec<Message> {
     ]);
     out.extend(disk_messages());
     out.extend(partition_messages());
+    out.extend(
+        every_sweep()
+            .into_iter()
+            .map(|s| Message::Sweep(Box::new(s))),
+    );
     out
 }
 
@@ -327,6 +393,8 @@ fn meta() -> PartitionMeta {
         name: "users-db".to_string(),
         kind: "records".to_string(),
         caps: caps(),
+        group: 7,
+        line: 1 << 40,
     }
 }
 
@@ -339,12 +407,18 @@ fn partition_messages() -> Vec<Message> {
             epoch: 2,
             commit_id: (5 << 32) | 9,
             root: Some(u128::MAX - 3),
+            time: Time(1 << 41),
+            line: 12,
+            cut: 3,
         },
         LogEntry {
             index: 8,
             epoch: 3,
             commit_id: 0,
             root: None,
+            time: Time((1 << 41) + 1),
+            line: 13,
+            cut: 4,
         },
     ];
     let mut out = vec![
@@ -365,6 +439,7 @@ fn partition_messages() -> Vec<Message> {
             epoch: 9,
             primary: Some(NodeId(501)),
             members: members.clone(),
+            group: 1,
         },
         Message::PartitionLocated {
             partition_id: 4,
@@ -373,6 +448,7 @@ fn partition_messages() -> Vec<Message> {
             epoch: 10,
             primary: None,
             members: members.clone(),
+            group: 1,
         },
         Message::RegisterPartitionServer {
             partitions: Vec::new(),
@@ -465,6 +541,61 @@ fn partition_messages() -> Vec<Message> {
             partition_id: 6,
             index: 3,
         },
+        Message::GetVersion {
+            partition_id: 3,
+            time: Time(1 << 42),
+        },
+        Message::MoveLine {
+            partition_id: 3,
+            epoch: 2,
+            line: 77,
+        },
+        Message::LineMoved {
+            partition_id: 3,
+            line: 77,
+        },
+        Message::ListPartitions { after: 9 },
+        Message::PartitionList {
+            partitions: vec![ListedPartition {
+                partition_id: 10,
+                group: 2,
+                name: "p".to_string(),
+            }],
+            done: false,
+        },
+        Message::ListBlocks { group: 2, from: 9 },
+        Message::BlockList {
+            line: 12,
+            blocks: vec![
+                ListedBlock {
+                    block_id: 9,
+                    state: BlockState::Sealed {
+                        length: 5,
+                        checksum: 6,
+                    },
+                    servers: vec![NodeId(1), NodeId(u64::MAX)],
+                },
+                ListedBlock {
+                    block_id: 10,
+                    state: BlockState::Open,
+                    servers: Vec::new(),
+                },
+            ],
+            done: true,
+        },
+        Message::MeasureBlock { block_id: 9 },
+        Message::BlockMeasured {
+            block_id: 9,
+            bytes: 1 << 40,
+        },
+        Message::GetEntries {
+            partition_id: 3,
+            from: 8,
+        },
+        Message::Entries {
+            head: 9,
+            entries: vec![LogEntry::default(); 2],
+        },
         Message::Entry {
             index: 3,
             root: Some(u128::MAX),
@@ -476,6 +607,8 @@ fn partition_messages() -> Vec<Message> {
             base_index: 4,
             base_root: Some(17),
             root: None,
+            group: 1,
+            oldest: None,
         },
         Message::Committed {
             index: 9,
@@ -587,6 +720,9 @@ fn partition_fields_are_checked_on_decode() {
         w.u64(entry.commit_id);
         w.u8(has_root);
         w.u128(entry.root.unwrap_or(0));
+        w.u64(entry.time.0);
+        w.u64(entry.line);
+        w.u64(entry.cut);
         w.into_bytes()
     };
     let entry = LogEntry {
@@ -594,6 +730,7 @@ fn partition_fields_are_checked_on_decode() {
         epoch: 1,
         commit_id: 1,
         root: Some(3),
+        ..LogEntry::default()
     };
     invalid(APPEND, append(5, entry, 1));
     invalid(APPEND, append(0, LogEntry { index: 0, ..entry }, 1));
@@ -618,8 +755,8 @@ fn every_kind_is_distinct() {
     let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
     kinds.sort_unstable();
     kinds.dedup();
-    // Every one of the 71 variants appears, some more than once.
-    assert_eq!(kinds.len(), 71);
+    // Every one of the 83 variants appears, some more than once.
+    assert_eq!(kinds.len(), 83);
 }
 
 #[test]
@@ -666,6 +803,7 @@ fn oversized_frames_are_rejected() {
         alloc_id: 1,
         checksum: 2,
         bytes: vec![7; MAX_FRAME],
+        group: NO_GROUP,
     };
     let bytes = encode_frame_unchecked(&big);
     assert_eq!(decode_frame(&bytes), Err(WireError::TooLong));

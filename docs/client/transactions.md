@@ -127,6 +127,7 @@ applies determines the response:
 | The log contains an entry of a later commit under the same client ID after the base | Rejected: `Superseded` |
 | The primary has answered or queued a later commit under the same client ID | Rejected: `Superseded` |
 | The base is not an entry of this log | Rejected: `UnknownBase` |
+| The commit's blocks were written for another group than the partition's | Rejected: `WrongGroup` |
 | The base stopped being the head more than `max_base_age` ago (one hour by default) | Rejected: `BaseTooOld` |
 | `max_queue` commits are already waiting (64 by default) | `Busy`. The client resends the commit. |
 | None of the above | The commit is queued. |
@@ -207,6 +208,7 @@ Rejection reasons:
 | `Conflict(detail)` | The type's merge function refused the commit. For `named`, the detail is described below. | Start again from the new head (section 7). If the function refuses for a reason that another attempt cannot fix, stop instead. |
 | `BaseTooOld` | The base has been out of date for longer than `max_base_age`. | Start again from the new head (section 7). |
 | `UnknownBase` | The base is not in this partition's log. A base read from the head never causes this. | Treat it as a bug. Do not retry. |
+| `WrongGroup` | The commit's data was written into the files of another group of partitions. A transaction of this API always writes for its own partition's group, so this reason should not occur through this API. | Treat it as a bug. Do not retry. |
 | `Superseded` | The commit was not added, and a later commit under the same client ID has already been answered. This API retires a client ID as soon as one of its commits ends in doubt, so this reason should not occur through this API. | Treat the commit as not added, and do not resume it again. |
 
 The detail of a `named` conflict is one of the following:
@@ -415,3 +417,5 @@ A read needs no commit and takes no part in the pipeline described above.
   sends nothing.
 - To read several records as of the same moment, read them all from one view.
 - To return to the same version later, keep `view.head().index`.
+- To read the version that was the newest at some time in the past, ask
+  `partition.version_at(time)` for its `Head`, and open its `index`.

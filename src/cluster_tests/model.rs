@@ -6,12 +6,13 @@ use std::time::Duration;
 use super::support::{aging, wait_until_sealed, write_some};
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig};
+use crate::lookup::{JOURNAL_FILE, LookupConfig, Record, read_journal};
 use crate::test_support::{
     CRASH_ONE_IN, Rng, SimCluster, block_of, locate, read_from, sim_client_config,
     sim_lookup_config, single_lookup_config, tiny_server_config,
 };
-use crate::transport::sim::{SimConfig, SimEndpoint};
-use crate::wire::NodeId;
+use crate::transport::sim::{START, SimConfig, SimEndpoint};
+use crate::wire::{NodeId, Time};
 
 /// The model test of the block services: rounds of writes and reads on a network that
 /// drops, delays, duplicates and reorders frames, while servers stop and restart, up
@@ -25,10 +26,7 @@ use crate::wire::NodeId;
 fn the_model_with_faults() {
     let mut rounds_with_two_down = 0;
     for seed in 0..8u64 {
-        let server = BlockServerConfig {
-            max_open_age: Duration::from_millis(1500),
-            ..tiny_server_config()
-        };
+        let server = tiny_server_config();
         let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN);
         if seed % 2 == 1 {
             // Odd seeds: syncs that take about a frame's latency, so that frames are
@@ -40,8 +38,9 @@ fn the_model_with_faults() {
             sim,
             4,
             server,
-            sim_lookup_config(),
+            in_groups(sim_lookup_config()),
         );
+        let mut writes = Vec::new();
         let mut store = c.client(ClientConfig {
             cache_budget: 0,
             ..sim_client_config()
@@ -69,10 +68,14 @@ fn the_model_with_faults() {
             if down.len() == 2 {
                 rounds_with_two_down += 1;
             }
+            let group = 1 + round % 2;
+            store.begin_work(group);
             for _ in 0..6 {
                 let bytes = rng.bytes_upto(80);
+                let began = c.network.now();
                 match store.write(&bytes) {
                     Ok(key) => {
+                        writes.push((began, group, block_of(key)));
                         assert!(model.insert(key.as_u128(), bytes).is_none(), "{context}");
                     }
                     // Allowed while a server is down and not yet seen as lost.
@@ -119,6 +122,7 @@ fn the_model_with_faults() {
             wait_until_sealed(&c, &probe, block);
         }
         check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
+        c.network.run_for(Duration::from_secs(1));
         assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
         assert!(stops > 0, "seed {seed}: no server stopped");
         eprintln!(
@@ -127,6 +131,7 @@ fn the_model_with_faults() {
             blocks.len(),
             c.network.stats()
         );
+        check_lines(&c, &writes, &format!("seed {seed}"));
     }
     assert!(rounds_with_two_down > 0);
     eprintln!("{rounds_with_two_down} rounds with two servers down");
@@ -149,10 +154,7 @@ const CRASH_ONE_IN_SINGLE: u64 = 150;
 fn the_model_in_the_single_shape() {
     let mut crashes = 0;
     for seed in 0..6u64 {
-        let server = BlockServerConfig {
-            max_open_age: Duration::from_millis(1500),
-            ..tiny_server_config()
-        };
+        let server = tiny_server_config();
         let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN_SINGLE);
         if seed % 2 == 1 {
             sim.max_sync = Duration::from_millis(8);
@@ -162,8 +164,9 @@ fn the_model_in_the_single_shape() {
             sim,
             1,
             server,
-            single_lookup_config(),
+            in_groups(single_lookup_config()),
         );
+        let mut writes = Vec::new();
         let mut store = c.client(ClientConfig {
             cache_budget: 0,
             ..sim_client_config()
@@ -175,10 +178,14 @@ fn the_model_in_the_single_shape() {
         let mut unavailable_reads = 0;
         for round in 0..20 {
             let context = format!("seed {seed} round {round}");
+            let group = 1 + round % 2;
+            store.begin_work(group);
             for _ in 0..6 {
                 let bytes = rng.bytes_upto(80);
+                let began = c.network.now();
                 match store.write(&bytes) {
                     Ok(key) => {
+                        writes.push((began, group, block_of(key)));
                         assert!(model.insert(key.as_u128(), bytes).is_none(), "{context}");
                     }
                     // While the server or the lookup service starts again.
@@ -228,6 +235,7 @@ fn the_model_in_the_single_shape() {
             wait_until_sealed(&c, &probe, block);
         }
         check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
+        c.network.run_for(Duration::from_secs(1));
         assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
         let stats = c.network.stats();
         crashes += stats.power_losses + stats.process_crashes;
@@ -236,28 +244,27 @@ fn the_model_in_the_single_shape() {
             model.len(),
             blocks.len(),
         );
+        check_lines(&c, &writes, &format!("seed {seed}"));
     }
     assert!(crashes > 0, "no service crashed");
 }
 
-/// A recorded run, which must go exactly as it did, frame for frame. Recorded first
-/// before the simulator could host threads, and again once, in step 3 of the service
-/// throughput plan, when seal work moved to a disk worker on a hosted thread, builds
-/// spread over the servers and sealed files gained version 2.
+/// A recorded run, which must go exactly as it did, frame for frame. A change that alters
+/// what the services send on purpose records it again. Any other difference is a fault.
 #[test]
 fn a_cluster_run_matches_the_recorded_baseline() {
     // Sealed blocks read on the servers' threads, as when the baseline was recorded:
     // read workers add frames of their own.
     let config = BlockServerConfig {
         read_workers: 0,
-        ..aging()
+        ..tiny_server_config()
     };
     let mut c = SimCluster::new(
         "baseline",
         SimConfig::faulty(5),
         4,
         config,
-        sim_lookup_config(),
+        aging(sim_lookup_config()),
     );
     let mut store = c.client(ClientConfig {
         cache_budget: 0,
@@ -275,14 +282,65 @@ fn a_cluster_run_matches_the_recorded_baseline() {
     let s = c.network.stats();
     assert_eq!(
         (
-            c.network.now().0,
+            c.network.now().since(START).as_millis(),
             s.sent,
             s.dropped,
             s.duplicated,
             s.delivered
         ),
-        (5854, 902, 23, 27, 859)
+        (5711, 890, 21, 27, 850)
     );
+}
+
+/// `lookup` with two groups, blocks sealed after 1.5 seconds, and lines that follow half a
+/// second behind.
+fn in_groups(lookup: LookupConfig) -> LookupConfig {
+    LookupConfig {
+        groups: 2,
+        max_open_age: Duration::from_millis(1500),
+        unfinished_for: Some(Duration::from_millis(500)),
+        line_every: Duration::from_millis(200),
+        ..lookup
+    }
+}
+
+/// Checks the two promises of groups and lines against the journal. `writes` holds when
+/// each write began, its group and the block that stored it. The block must be of that
+/// group, and no line picked before the write began may be above it.
+fn check_lines(c: &SimCluster, writes: &[(Time, u32, u64)], context: &str) {
+    c.stop_all();
+    let mut group_of = BTreeMap::new();
+    let mut lines = Vec::new();
+    for record in read_journal(&c.dir().join("lookup").join(JOURNAL_FILE))
+        .unwrap()
+        .0
+    {
+        match record {
+            Record::BlockCreated {
+                block_id, group, ..
+            } => {
+                group_of.insert(block_id, group);
+            }
+            Record::LinePicked { group, line, at } => lines.push((at, group, line)),
+            _ => {}
+        }
+    }
+    for &(began, group, block) in writes {
+        assert_eq!(group_of[&block], group, "block {block}: {context}");
+        for &(at, of, line) in &lines {
+            let below = at < began && of == group && block < line;
+            assert!(!below, "block {block} is below line {line}: {context}");
+        }
+    }
+    for group in [1, 2] {
+        let last = lines.iter().rev().find(|(_, of, _)| *of == group);
+        let written = writes.iter().filter(|w| w.1 == group).map(|w| w.2).max();
+        // Every block is sealed by the end, so the line has passed the last one written.
+        assert!(
+            last.unwrap().2 > written.unwrap(),
+            "group {group}: {context}"
+        );
+    }
 }
 
 /// Every key reads back from every running server in its block's current set.

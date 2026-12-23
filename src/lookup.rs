@@ -2,9 +2,16 @@
 //! block.
 //!
 //! It issues `client_id`s and `block_id`s, places each new block on a set of servers,
-//! answers where a block is, and keeps a small *open pool* of blocks that it hands out
-//! in turn, so that many clients write to the same few blocks. Every change to that
-//! state is appended to a journal first and replayed when the service starts.
+//! and answers where a block is.
+//!
+//! A *group* is a set of partitions that share block files. No partition outside the group
+//! uses those files, so each group can be cleaned up apart from the others. The service
+//! keeps a small *open pool* of blocks for each group, and one for blocks of no group. It
+//! hands out the blocks of a pool in turn, so that many clients write to the same few
+//! blocks.
+//!
+//! Every change to that state is appended to a journal first and replayed when the service
+//! starts.
 //!
 //! It also coordinates every seal (see [`seal`]) and repairs sealed blocks whose
 //! servers are lost. And it keeps the table of partitions (see [`partitions`]):
@@ -19,14 +26,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
-use crate::wire::{BlockState, Message, NodeId, Time};
+use crate::wire::{BlockState, ListedBlock, Message, NO_GROUP, NodeId, Time};
 
 mod journal;
+mod line;
 mod partitions;
 mod seal;
 
 use journal::Journal;
 pub(crate) use journal::{Record, framed, read as read_journal};
+use line::Lines;
 pub(crate) use partitions::{PartitionSummary, majority};
 use partitions::{Partitions, Promised};
 use seal::Seal;
@@ -36,7 +45,7 @@ use seal::Seal;
 pub struct LookupConfig {
     /// How many servers hold each block.
     pub replication: usize,
-    /// How many open blocks are handed out in turn.
+    /// How many open blocks of each group are handed out in turn.
     pub open_pool_size: usize,
     /// A server not heard from for this long is treated as lost.
     pub heartbeat_timeout: Duration,
@@ -50,12 +59,27 @@ pub struct LookupConfig {
     pub sync_journal: bool,
     /// How many partition servers hold each partition.
     pub partition_replication: usize,
+    /// How many groups new partitions are spread over. Each group has block files of its
+    /// own, so it can be cleaned up without reading the partitions of other groups. A
+    /// partition keeps the group it was given, so a new number holds only for partitions
+    /// made later.
+    pub groups: u32,
+    /// How long a block may stay open before its seal is started, full or not.
+    pub max_open_age: Duration,
+    /// How long after a block has taken its last write it may still be used by work that
+    /// has not committed. Until then the group's *line* stays below it, and the clean-up
+    /// leaves it alone. With `None` no line ever moves, which suits a system with no
+    /// sweeper to use it.
+    pub unfinished_for: Option<Duration>,
+    /// How often a new line is picked.
+    pub line_every: Duration,
 }
 
 impl Default for LookupConfig {
     /// Three copies of each block, a pool of two, a 10-second heartbeat timeout, a
-    /// 30-second seal timeout, a retry a second, a synced journal and three members
-    /// for each partition.
+    /// 30-second seal timeout, a retry a second, a synced journal, three members for
+    /// each partition and one group. A block is open for 10 minutes at the most. No line
+    /// moves, and one would be picked every hour.
     fn default() -> Self {
         Self {
             replication: 3,
@@ -65,6 +89,10 @@ impl Default for LookupConfig {
             retry_interval: Duration::from_secs(1),
             sync_journal: true,
             partition_replication: 3,
+            groups: 1,
+            max_open_age: Duration::from_secs(600),
+            unfinished_for: None,
+            line_every: Duration::from_secs(3600),
         }
     }
 }
@@ -81,6 +109,12 @@ impl LookupConfig {
         if self.partition_replication == 0 {
             return Err("partition_replication must be at least 1");
         }
+        if self.groups == 0 {
+            return Err("groups must be at least 1");
+        }
+        if self.line_every.is_zero() {
+            return Err("line_every must be longer than zero");
+        }
         Ok(())
     }
 }
@@ -89,11 +123,18 @@ impl LookupConfig {
 const CLIENT_ID_BATCH: u32 = 64;
 
 /// The name of the journal file in the service's directory.
+/// The most blocks or partitions one reply lists.
+const LISTED_AT_ONCE: usize = 4096;
+
 pub(crate) const JOURNAL_FILE: &str = "lookup.journal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlockInfo {
     servers: Vec<NodeId>,
+    group: u32,
+    created: Time,
+    /// When it was known to take no more writes, once a server had frozen it.
+    closed: Option<Time>,
     state: BlockState,
     /// The servers known to hold the sealed version.
     holders: BTreeSet<NodeId>,
@@ -106,9 +147,19 @@ struct BlockInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockSummary {
     pub(crate) block_id: u64,
+    pub(crate) group: u32,
     pub(crate) servers: Vec<NodeId>,
     pub(crate) state: BlockState,
     pub(crate) holders: Vec<NodeId>,
+}
+
+/// The open blocks of one group being handed out.
+#[derive(Debug, Default)]
+struct Pool {
+    /// Oldest first.
+    blocks: Vec<u64>,
+    /// Where in `blocks` the next hand-out starts.
+    cursor: usize,
 }
 
 /// The block lookup service.
@@ -130,10 +181,9 @@ pub struct LookupService {
     /// When the service first saw the time. A server it has not heard from since
     /// counts as heard from then, so a restart gives every server time to register.
     started: Option<Time>,
-    /// The open blocks being handed out, oldest first.
-    pool: Vec<u64>,
-    /// Where in the pool the next hand-out starts.
-    pool_cursor: usize,
+    /// Each group's open blocks, and those of no group.
+    pools: BTreeMap<u32, Pool>,
+    lines: Lines,
     /// Where in the list of live servers the next block's set starts.
     placement_cursor: usize,
     /// The seals that have not reached a sealed version yet.
@@ -200,8 +250,8 @@ impl LookupService {
             known: BTreeSet::new(),
             lost: BTreeSet::new(),
             started: None,
-            pool: Vec::new(),
-            pool_cursor: 0,
+            pools: BTreeMap::new(),
+            lines: Lines::default(),
             placement_cursor: 0,
             seals: BTreeMap::new(),
             needs_repair: BTreeSet::new(),
@@ -219,7 +269,10 @@ impl LookupService {
         for (&block_id, block) in &service.blocks {
             service.known.extend(block.servers.iter().copied());
             match block.state {
-                BlockState::Open => service.pool.push(block_id),
+                BlockState::Open => {
+                    let pool = service.pools.entry(block.group).or_default();
+                    pool.blocks.push(block_id);
+                }
                 BlockState::Sealing => {
                     service.seals.insert(block_id, Seal::new());
                 }
@@ -240,6 +293,7 @@ impl LookupService {
             .iter()
             .map(|(&block_id, b)| BlockSummary {
                 block_id,
+                group: b.group,
                 servers: b.servers.clone(),
                 state: b.state,
                 holders: b.holders.iter().copied().collect(),
@@ -262,11 +316,19 @@ impl LookupService {
                 self.client_ids_reserved = self.client_ids_reserved.max(upto);
                 self.next_client_id = self.client_ids_reserved;
             }
-            Record::BlockCreated { block_id, servers } => {
+            Record::BlockCreated {
+                block_id,
+                group,
+                at,
+                servers,
+            } => {
                 self.blocks.insert(
                     block_id,
                     BlockInfo {
                         servers,
+                        group,
+                        created: at,
+                        closed: None,
                         state: BlockState::Open,
                         holders: BTreeSet::new(),
                         previous: None,
@@ -276,6 +338,12 @@ impl LookupService {
             }
             // From `Open`, a seal; from `Sealed`, the block is sealed again because no
             // live server holds the sealed version.
+            Record::BlockClosed { block_id, at } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.closed = Some(at);
+                }
+            }
+            Record::LinePicked { group, line, at } => self.lines.replay(group, line, at),
             Record::SealStarted { block_id } => {
                 if let Some(block) = self.blocks.get_mut(&block_id) {
                     block.previous = match block.state {
@@ -374,9 +442,22 @@ impl LookupService {
         Ok(())
     }
 
-    /// The open blocks being handed out.
-    pub fn pool(&self) -> &[u64] {
-        &self.pool
+    /// The open blocks of `group`, or of none (`NO_GROUP`), being handed out.
+    pub fn pool(&self, group: u32) -> &[u64] {
+        self.pools.get(&group).map_or(&[], |p| &p.blocks)
+    }
+
+    /// Whether `block_id` is being handed out.
+    fn in_pool(&self, block_id: u64) -> bool {
+        self.blocks
+            .get(&block_id)
+            .is_some_and(|b| self.pool(b.group).contains(&block_id))
+    }
+
+    /// Whether `group` exists. It does if new partitions are put in it or if a partition
+    /// already has it. `NO_GROUP` counts as existing.
+    fn has_group(&self, group: u32) -> bool {
+        group == NO_GROUP || group <= self.config.groups || self.partitions.has_group(group)
     }
 
     /// The servers heard from within `heartbeat_timeout` of `now`, in order.
@@ -427,47 +508,55 @@ impl LookupService {
         Some(Message::ClientRegistered { client_id })
     }
 
-    /// Hands out an open block. `None` if the journal could not record a change, so
-    /// the client times out and asks again.
+    /// Hands out an open block of `group`. `None` if the journal could not record a
+    /// change, so the client times out and asks again.
     fn next_block(
         &mut self,
+        group: u32,
         full: Option<u64>,
         failed: Option<u64>,
         now: Time,
         out: &mut Outbox,
     ) -> Option<Message> {
         if let Some(block_id) = full
-            && self.pool.contains(&block_id)
+            && self.in_pool(block_id)
         {
             self.start_seal(block_id, now, out).ok()?;
         }
-        while self.pool.len() < self.config.open_pool_size {
-            match self.create_block(now).ok()? {
-                Some(block_id) => self.pool.push(block_id),
+        if !self.has_group(group) {
+            return Some(Message::NotFound);
+        }
+        while self.pool(group).len() < self.config.open_pool_size {
+            match self.create_block(group, now).ok()? {
+                Some(block_id) => {
+                    let pool = self.pools.entry(group).or_default();
+                    pool.blocks.push(block_id);
+                }
                 None => break,
             }
         }
-        if self.pool.is_empty() {
+        let pool = self.pools.entry(group).or_default();
+        if pool.blocks.is_empty() {
             return Some(Message::NoServers);
         }
         // In turn, passing over the block that just failed if there is another.
-        let n = self.pool.len();
-        let start = self.pool_cursor % n;
+        let n = pool.blocks.len();
+        let start = pool.cursor % n;
         let pick = (0..n)
             .map(|i| (start + i) % n)
-            .find(|&i| Some(self.pool[i]) != failed)
+            .find(|&i| Some(pool.blocks[i]) != failed)
             .unwrap_or(start);
-        self.pool_cursor = pick + 1;
-        let block_id = self.pool[pick];
+        pool.cursor = pick + 1;
+        let block_id = pool.blocks[pick];
         Some(Message::BlockAssigned {
             block_id,
             servers: self.blocks[&block_id].servers.clone(),
         })
     }
 
-    /// Creates a block on `replication` live servers, chosen in rotation. `None` if
-    /// too few servers are alive.
-    fn create_block(&mut self, now: Time) -> io::Result<Option<u64>> {
+    /// Creates a block of `group` on `replication` live servers, chosen in rotation.
+    /// `None` if too few servers are alive.
+    fn create_block(&mut self, group: u32, now: Time) -> io::Result<Option<u64>> {
         let live = self.live_servers(now);
         if live.len() < self.config.replication {
             return Ok(None);
@@ -477,7 +566,12 @@ impl LookupService {
             .map(|i| live[(start + i) % live.len()])
             .collect();
         let block_id = self.next_block_id;
-        self.record(Record::BlockCreated { block_id, servers })?;
+        self.record(Record::BlockCreated {
+            block_id,
+            group,
+            at: now,
+            servers,
+        })?;
         self.placement_cursor += 1;
         Ok(Some(block_id))
     }
@@ -490,6 +584,26 @@ impl LookupService {
                 state: block.state,
             },
             None => Message::NotFound,
+        }
+    }
+
+    /// The blocks of `group` from the id `from` on, as many as one reply lists.
+    fn list_blocks(&self, group: u32, from: u64) -> Message {
+        let mut of_group = (self.blocks.range(from..)).filter(|(_, b)| b.group == group);
+        let blocks: Vec<ListedBlock> = (of_group.by_ref().take(LISTED_AT_ONCE))
+            .map(|(&block_id, block)| ListedBlock {
+                block_id,
+                state: block.state,
+                servers: match block.state {
+                    BlockState::Sealed { .. } => block.holders.iter().copied().collect(),
+                    _ => block.servers.clone(),
+                },
+            })
+            .collect();
+        Message::BlockList {
+            line: self.lines.of(group),
+            blocks,
+            done: of_group.next().is_none(),
         }
     }
 
@@ -621,8 +735,14 @@ impl Service for LookupService {
         let from = envelope.from;
         let reply = match &envelope.message {
             Message::RegisterClient => self.register_client(),
-            Message::NextBlock { full, failed } => self.next_block(*full, *failed, now, out),
+            Message::NextBlock {
+                group,
+                full,
+                failed,
+            } => self.next_block(*group, *full, *failed, now, out),
             Message::Locate { block_id } => Some(self.locate(*block_id)),
+            Message::ListPartitions { after } => Some(self.partitions.list(*after)),
+            Message::ListBlocks { group, from } => Some(self.list_blocks(*group, *from)),
             Message::CountServers => Some(Message::ServerCount {
                 block_servers: count(self.live_servers(now).len()),
                 partition_servers: count(self.live_partition_servers(now).len()),
@@ -683,9 +803,13 @@ impl Service for LookupService {
                 self.on_appointed(from, *partition_id, *epoch);
                 None
             }
+            Message::LineMoved { partition_id, line } => {
+                self.on_line_moved(*partition_id, *line);
+                None
+            }
             Message::Ping { token } => Some(Message::Pong { token: *token }),
             Message::RequestSeal { block_id } => {
-                if self.pool.contains(block_id) {
+                if self.in_pool(*block_id) {
                     let _ = self.start_seal(*block_id, now, out);
                 }
                 None
@@ -746,8 +870,10 @@ impl Service for LookupService {
     fn tick(&mut self, now: Time, out: &mut Outbox) {
         self.note_start(now);
         self.check_lost(now, out);
+        self.seal_old_blocks(now, out);
         self.drive_seals(now, out);
         self.drive_partitions(now, out);
+        self.drive_lines(now, out);
         if self
             .last_repair
             .is_none_or(|t| now >= t.after(self.config.retry_interval))

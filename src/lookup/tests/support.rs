@@ -74,7 +74,15 @@ pub(super) fn next_block(
     failed: Option<u64>,
     now: u64,
 ) -> (u64, Vec<NodeId>) {
-    match call(s, Message::NextBlock { full, failed }, now) {
+    match call(
+        s,
+        Message::NextBlock {
+            full,
+            failed,
+            group: NO_GROUP,
+        },
+        now,
+    ) {
         Some(Message::BlockAssigned { block_id, servers }) => (block_id, servers),
         other => panic!("unexpected reply {other:?}"),
     }

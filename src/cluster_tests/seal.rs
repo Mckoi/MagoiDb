@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::support::{
-    Written, aging, assert_everywhere, cluster, cluster_with, open_file_exists, orphan,
-    sealed_file, tell, wait_until_sealed, write_some,
+    Written, assert_everywhere, cluster, cluster_aging, open_file_exists, orphan, sealed_file,
+    tell, wait_until_sealed, write_some,
 };
 use crate::block_store::{BlockKey, BlockStore, ClientConfig};
-use crate::test_support::{block_of, locate, read_from, sim_client_config};
+use crate::test_support::{block_of, locate, read_from, sim_client_config, tiny_server_config};
 use crate::transport::sim::SimEndpoint;
 use crate::wire::{AllocId, BlockState, Message, NodeId, RejectReason};
 
@@ -41,7 +41,7 @@ fn a_seal_with_every_server_present() {
 
 #[test]
 fn a_block_open_too_long_is_sealed() {
-    let mut c = cluster_with("seal_by_age", aging());
+    let mut c = cluster_aging("seal_by_age", tiny_server_config());
     let mut store = c.client(sim_client_config());
     let probe = c.endpoint();
     let written = write_some(&mut store, 3, 30, 2);
@@ -59,7 +59,7 @@ fn a_block_open_too_long_is_sealed() {
 
 #[test]
 fn a_server_down_during_the_freeze_gets_the_copy_when_it_returns() {
-    let mut c = cluster_with("seal_server_down", aging());
+    let mut c = cluster_aging("seal_server_down", tiny_server_config());
     let mut store = c.client(sim_client_config());
     let probe = c.endpoint();
     let written = write_some(&mut store, 5, 30, 3);

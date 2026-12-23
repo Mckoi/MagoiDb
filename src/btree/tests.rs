@@ -5,6 +5,7 @@ mod changed;
 mod cursor;
 mod failure;
 mod graft;
+mod links;
 mod memory;
 mod model;
 mod stop;

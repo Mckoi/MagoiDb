@@ -499,9 +499,8 @@ fn sources_stopped_at_awkward_points() {
     let last = *whole.entries.last().unwrap();
     let appended = LogEntry {
         index: last.index + 1,
-        epoch: last.epoch,
         commit_id: (77 << 32) | 1,
-        root: last.root,
+        ..last
     };
     append_to_log(&log(0), &[appended]).unwrap();
     cut_log(&log(2), last.index - 1).unwrap();
@@ -689,6 +688,8 @@ fn a_partition_never_given_a_primary_is_copied_with_new_logs() {
         name: "c".to_string(),
         kind: named::KIND.to_string(),
         caps: TreeCaps::DEFAULT,
+        group: 1,
+        line: 0,
     };
     journal_append(
         &src.join("lookup"),
@@ -968,7 +969,7 @@ fn logs_whose_members_moved_different_numbers_of_entries() {
                 let (copied, _) = read_log_file(&path).unwrap();
                 assert_eq!(copied.start.index, head.index - keep, "{name}");
                 let old = std::fs::metadata(old_path(&path)).unwrap().len();
-                assert_eq!(old, (head.index - keep) * 45, "{name}");
+                assert_eq!(old, (head.index - keep) * 69, "{name}");
             }
         }
         let engine = Engine::local(&target, config(to)).unwrap();

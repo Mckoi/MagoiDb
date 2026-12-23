@@ -21,10 +21,14 @@ pub mod disk;
 pub mod message;
 pub mod partition;
 pub mod runs;
+pub mod sweep;
 
 pub use message::{BlockState, Message, RejectReason};
-pub use partition::{CommitRejection, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps};
+pub use partition::{
+    CommitRejection, HeldPartition, LogEntry, NO_GROUP, Outcome, PartitionMeta, TreeCaps,
+};
 pub use runs::Run;
+pub use sweep::{ListedBlock, ListedPartition, Sweep};
 
 /// The frame format version.
 pub const VERSION: u8 = 1;
@@ -54,7 +58,7 @@ impl fmt::Display for NodeId {
     }
 }
 
-/// Milliseconds since the network started. Services are given the time and never read
+/// Milliseconds since 1970. Services are given the time and never read
 /// a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Time(pub u64);

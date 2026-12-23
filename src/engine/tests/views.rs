@@ -2,10 +2,12 @@
 
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::ops::{Bound, RangeBounds};
+use std::time::{Duration, UNIX_EPOCH};
 
 use super::support::{PLAIN, cluster, partition, put_all, rk, settings};
 use crate::engine::*;
 use crate::test_support::{Rng, SimConnector};
+use crate::wire::Time;
 
 #[test]
 fn a_view_never_changes() {
@@ -53,6 +55,46 @@ fn view_at_opens_each_older_version() {
         db.view_at(last.index + 5),
         Err(Error::Partition(PartitionError::NotFound))
     ));
+}
+
+/// `version_at` finds the version that was the newest at each moment, from before the
+/// partition was made to after its last commit. Some of the entries have moved out of
+/// memory to the old file.
+#[test]
+fn version_at_finds_the_version_that_was_the_newest() {
+    let c = cluster("magoi_version_at");
+    let engine = c.engine(settings());
+    let time = |now: Time| UNIX_EPOCH + Duration::from_millis(now.0);
+    let before = c.network.now();
+    c.network.run_for(Duration::from_millis(50));
+    let db = partition(&engine, "db", PLAIN);
+    let first = db.head().unwrap();
+    let mut known = vec![(c.network.now(), first)];
+    for i in 0..12u8 {
+        c.network.run_for(Duration::from_millis(u64::from(i) * 7));
+        let head = put_all(&db, &[(1, &[i + 1])]);
+        known.push((c.network.now(), head));
+    }
+    assert!(matches!(
+        db.version_at(time(before)),
+        Err(Error::Partition(PartitionError::NotFound))
+    ));
+    assert!(matches!(
+        db.version_at(UNIX_EPOCH - Duration::from_secs(1)),
+        Err(Error::Partition(PartitionError::NotFound))
+    ));
+    for (at, head) in &known {
+        assert_eq!(db.version_at(time(*at)).unwrap(), *head);
+    }
+    let last = known.last().unwrap();
+    assert_eq!(
+        db.version_at(time(Time(last.0.0 + 86_400_000))).unwrap(),
+        last.1
+    );
+    assert_eq!(
+        db.view_at(known[3].1.index).unwrap().get(rk(1)).unwrap(),
+        [3]
+    );
 }
 
 #[test]

@@ -9,6 +9,24 @@ use crate::service::tests::Echo;
 use crate::service::{Envelope, Outbox, RunCounters, RunStats, SyncDone, SyncJob};
 use crate::wire::{Message, Time, decode_frame, encode_frame};
 
+#[test]
+fn the_clock_starts_from_the_computer_s_and_a_clock_far_ahead_goes_on_from_a_bound() {
+    let before = read_clock(SystemTime::now());
+    let network = LocalNetwork::new();
+    let now = network.now().0;
+    assert!(before <= now && now <= read_clock(SystemTime::now()) + 1000);
+
+    let after = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+    assert_eq!(read_clock(UNIX_EPOCH - Duration::from_secs(5)), 0);
+    assert_eq!(read_clock(after(1)), 1000);
+    // The year 2600.
+    assert_eq!(read_clock(after(19_880_000_000)), LATEST_CLOCK);
+    // A stamp and a request id of a time 250 years past the bound still fit.
+    let latest = LATEST_CLOCK + 250 * 366 * 86_400_000;
+    assert!(latest.checked_mul(1 << 16).is_some());
+    assert!(latest < 1 << (64 - 20));
+}
+
 fn ping(client: &LocalEndpoint, server: NodeId, token: u64) {
     client.send(
         server,

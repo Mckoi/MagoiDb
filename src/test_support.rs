@@ -118,7 +118,6 @@ pub(crate) fn tiny_server_config() -> BlockServerConfig {
         hard_limit: 1536,
         max_allocation: 256,
         chunk_size: 128,
-        max_open_age: Duration::from_secs(60),
         sync_writes: false,
         heartbeat_interval: Duration::from_millis(100),
         retry_interval: Duration::from_millis(100),
@@ -139,6 +138,9 @@ pub(crate) fn sim_lookup_config() -> LookupConfig {
         seal_timeout: Duration::from_secs(2),
         retry_interval: Duration::from_millis(100),
         sync_journal: false,
+        max_open_age: Duration::from_secs(60),
+        // A line that moves adds entries to the logs, which most tests count.
+        unfinished_for: None,
         ..LookupConfig::default()
     }
 }

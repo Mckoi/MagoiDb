@@ -14,7 +14,7 @@ use std::io::{Seek, SeekFrom, Write};
 use super::jobs::{Answer, JobKind};
 use super::{
     BUILD_EXTENSION, Block, BlockServer, CORRUPT_EXTENSION, FETCH_EXTENSION, OpenBlock,
-    SEALED_EXTENSION, SealedBlock, temp_path,
+    SEALED_EXTENSION, SealedBlock, UNKNOWN_GROUP, temp_path,
 };
 use crate::host::WorkerHost;
 use crate::service::{Outbox, names};
@@ -104,7 +104,7 @@ impl<H: WorkerHost> BlockServer<H> {
         if !self.blocks.contains_key(&block_id) {
             let path = self.open_path(block_id);
             let sync = self.config.sync_writes;
-            let Ok(block) = OpenBlock::create(&path, block_id, true, sync) else {
+            let Ok(block) = OpenBlock::create(&path, block_id, UNKNOWN_GROUP, true, sync) else {
                 return Vec::new();
             };
             if !self.sync_names() {

@@ -17,6 +17,7 @@ use magoidb::lookup::LookupService;
 use magoidb::partition::{
     LocalHost, PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig,
 };
+use magoidb::reclaim::{ReclaimConfig, Space, Sweeper};
 use magoidb::service::{RunCounters, RunSettings, RunStats};
 use magoidb::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use magoidb::wire::{AllocId, BlockState, Message, NodeId, decode_frame, encode_frame};
@@ -27,6 +28,7 @@ use crate::options::Options;
 /// The lookup service's address is `NodeId::LOOKUP`; block servers are 1 to
 /// `--servers`.
 const FIRST_PARTITION_SERVER: u64 = 500;
+const FIRST_SWEEPER: u64 = 5000;
 const FIRST_CLIENT: u64 = 10_000;
 const TICK: Duration = Duration::from_millis(10);
 
@@ -56,6 +58,8 @@ pub(crate) struct Cluster {
     temporary: bool,
     services: Vec<Running>,
     next_node: AtomicU64,
+    /// The sweeper, with `--sweep`. It is stopped before the services.
+    sweeper: Option<Sweeper>,
     /// Whether each service's syncs run on a sync thread (`--sync-thread`).
     sync_thread: bool,
 }
@@ -86,6 +90,7 @@ impl Cluster {
             dir,
             temporary,
             services: Vec::new(),
+            sweeper: None,
             next_node: AtomicU64::new(FIRST_CLIENT),
             sync_thread: options.sync_thread,
         };
@@ -149,7 +154,64 @@ impl Cluster {
             }
         }
         cluster.wait_for_block_servers()?;
+        if let Some(look_every) = options.sweep {
+            cluster.start_sweeper(look_every)?;
+        }
         Ok(cluster)
+    }
+
+    fn start_sweeper(&mut self, look_every: Duration) -> Result<()> {
+        let config = ReclaimConfig {
+            look_every,
+            ..ReclaimConfig::default()
+        };
+        let sweeper = Sweeper::start(
+            &self.network,
+            NodeId(FIRST_SWEEPER),
+            &self.dir.join("reclaim"),
+            &config,
+            &ClientConfig::default(),
+            &PartitionClientConfig::default(),
+        );
+        self.sweeper = Some(sweeper.map_err(|e| format!("starting the sweeper: {e}"))?);
+        Ok(())
+    }
+
+    /// How many versions the sweeper has not looked at yet, and how long it takes to look at
+    /// them now that nothing else runs. `None` without a sweeper.
+    pub(crate) fn sweeper_lag(&self, partitions: usize) -> Result<Option<String>> {
+        let Some(sweeper) = &self.sweeper else {
+            return Ok(None);
+        };
+        let io = |e: io::Error| format!("the sweeper: {e}");
+        let mut client = self.partitions();
+        let mut heads = 0;
+        for p in 0..partitions {
+            let head = client.head(&format!("p{p}"));
+            heads += head.map_err(|e| format!("head: {e}"))?.index;
+        }
+        let marked = |space: &Space| space.partitions.iter().map(|p| p.marked).sum::<u64>();
+        let (asks, polls) = (self.endpoint(), self.endpoint());
+        let behind = heads - marked(&sweeper.space(&polls, false).map_err(io)?);
+        std::thread::scope(|scope| {
+            let started = Instant::now();
+            let whole = scope.spawn(move || sweeper.space(&asks, true));
+            while marked(&sweeper.space(&polls, false).map_err(io)?) < heads {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let took = started.elapsed().as_secs_f64();
+            whole
+                .join()
+                .expect("asking the sweeper panicked")
+                .map_err(io)?;
+            let all = started.elapsed().as_secs_f64();
+            Ok(Some(format!(
+                "{behind} of {heads} versions behind at the end, looked at in {took:.2} s \
+                 ({:.0} a second); the sums and the check took {:.2} s more",
+                behind as f64 / took,
+                all - took
+            )))
+        })
     }
 
     fn add<S: magoidb::service::Service + Send + 'static>(&mut self, name: &str, id: NodeId, s: S) {
@@ -275,6 +337,7 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
+        self.sweeper = None;
         // Partition servers first, which stops their workers, then the block servers,
         // then the lookup service.
         let mut services = std::mem::take(&mut self.services);

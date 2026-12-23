@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::block_store::{BlockKey, ClusterBlockStore};
+use crate::block_store::{BlockKey, ClusterBlockStore, Written};
 use crate::btree::{BTree, RecordKey};
 use crate::lookup::LookupConfig;
 use crate::model::{self, named};
@@ -54,6 +54,7 @@ pub(super) struct Session {
     pub(super) partitions: PartitionClient<SimEndpoint>,
     pub(super) tree: BTree<ClusterBlockStore<SimEndpoint>>,
     name: String,
+    group: u32,
     pub(super) head: Head,
 }
 
@@ -62,24 +63,29 @@ impl Session {
         let mut partitions = c.partition_client();
         let info = partitions.open(name).unwrap();
         let head = partitions.head(name).unwrap();
-        let tree = BTree::open(
-            c.client(sim_client_config()),
-            head.root,
-            tree_config(info.caps),
-        )
-        .unwrap();
-        Self {
+        let store = c.client(sim_client_config());
+        let tree = BTree::open(store, head.root, tree_config(info.caps)).unwrap();
+        let session = Self {
             partitions,
             tree,
             name: name.to_string(),
+            group: info.group,
             head,
-        }
+        };
+        session.begin_work();
+        session
+    }
+
+    /// Starts a commit's work. What earlier ones wrote no longer counts as written.
+    fn begin_work(&self) {
+        self.tree.store().begin_work(self.group);
     }
 
     /// Reads the head again and continues from it.
     pub(super) fn refresh(&mut self) {
         self.head = self.partitions.head(&self.name).unwrap();
         self.tree.reopen(self.head.root);
+        self.begin_work();
     }
 
     /// Replaces each record with its bytes, records the write set, flushes and
@@ -91,7 +97,9 @@ impl Session {
         }
         named::write_metadata(&mut self.tree, self.head.index, &replaced(records)).unwrap();
         let root = self.tree.flush().unwrap().root();
-        let result = self.partitions.commit(&self.name, self.head, root);
+        let result = self
+            .partitions
+            .commit(&self.name, self.head, root, self.written());
         match &result {
             Ok(head) => {
                 self.head = *head;
@@ -99,7 +107,13 @@ impl Session {
             }
             Err(_) => self.tree.reopen(self.head.root),
         }
+        self.begin_work();
         result
+    }
+
+    /// What the session has written since its last commit or refresh.
+    pub(super) fn written(&self) -> Written {
+        self.tree.store().written()
     }
 
     pub(super) fn read(&self, key: u128) -> Vec<u8> {
@@ -162,6 +176,8 @@ pub(super) fn raw_commit(
         base_index: base.index,
         base_root: base.root.map(BlockKey::as_u128),
         root: root.map(BlockKey::as_u128),
+        group: 1,
+        oldest: None,
     }
 }
 

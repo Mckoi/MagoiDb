@@ -17,7 +17,11 @@ fn a_restarted_service_replays_its_journal() {
             servers_of.insert(block, servers);
             full = Some(block);
         }
-        servers_of.extend(s.pool().iter().map(|&b| (b, s.blocks[&b].servers.clone())));
+        servers_of.extend(
+            s.pool(NO_GROUP)
+                .iter()
+                .map(|&b| (b, s.blocks[&b].servers.clone())),
+        );
         let sealing: Vec<u64> = s
             .blocks
             .iter()
@@ -49,7 +53,7 @@ fn a_restarted_service_replays_its_journal() {
         .copied()
         .filter(|b| !sealing.contains(b))
         .collect();
-    assert_eq!(s.pool(), open.as_slice());
+    assert_eq!(s.pool(NO_GROUP), open.as_slice());
 
     // Servers register again before new blocks are placed, and block ids carry on.
     assert_eq!(s.live_servers(Time(0)), vec![]);
@@ -57,7 +61,7 @@ fn a_restarted_service_replays_its_journal() {
     let (block, _) = next_block(&mut s, Some(open[0]), None, 0);
     let newest = *servers_of.keys().max().unwrap();
     assert!(block == open[1] || block == newest + 1);
-    assert!(s.pool().contains(&(newest + 1)));
+    assert!(s.pool(NO_GROUP).contains(&(newest + 1)));
 }
 
 #[test]
@@ -143,7 +147,7 @@ fn seal_and_repair_records_replay() {
     // on from the freeze.
     assert!(s.needs_repair.contains(&replaced));
     assert!(s.seals.contains_key(&resealed));
-    assert!(!s.pool().contains(&replaced) && !s.pool().contains(&resealed));
+    assert!(!s.pool(NO_GROUP).contains(&replaced) && !s.pool(NO_GROUP).contains(&resealed));
 }
 
 /// A sync of the journal begun and ended apart, as the runner's sync thread runs it:
@@ -200,6 +204,8 @@ fn reshape_records_replay_and_the_read_only_replay_agrees() {
             name: "db".to_string(),
             kind: "named".to_string(),
             caps: TreeCaps::DEFAULT,
+            group: 1,
+            line: 0,
         };
         for record in [
             Record::SealStarted { block_id: block },

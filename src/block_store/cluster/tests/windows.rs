@@ -15,7 +15,7 @@ use crate::test_support::{
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{Crash, SimConfig, SimEndpoint};
-use crate::wire::BlockState;
+use crate::wire::{BlockState, NO_GROUP};
 
 /// The capacity race from the client's side: one server of a block has no room for
 /// the allocation, so the client moves on and ends with one id on every server.
@@ -49,6 +49,7 @@ fn a_write_refused_by_one_server_moves_to_another_block() {
             alloc_id: id.as_u128(),
             checksum: allocation_checksum(id, &bytes),
             bytes,
+            group: NO_GROUP,
         };
         seq += 1;
         match ask(&probe, c.servers[0], message) {
@@ -172,7 +173,7 @@ fn a_window_writes_again_only_what_not_every_server_stored() {
     let block = block_of(first);
     // Another writer fills the first server's file to 1456 bytes: room for exactly
     // two entries of 24 bytes (and 16 of header each) under the 1536-byte hard limit.
-    for (seq, n) in [256, 256, 256, 256, 256, 43].into_iter().enumerate() {
+    for (seq, n) in [256, 256, 256, 256, 256, 39].into_iter().enumerate() {
         let id = AllocId {
             block_id: block,
             client_id: 9999,
@@ -183,6 +184,7 @@ fn a_window_writes_again_only_what_not_every_server_stored() {
             alloc_id: id.as_u128(),
             checksum: allocation_checksum(id, &bytes),
             bytes,
+            group: NO_GROUP,
         };
         assert!(matches!(
             ask(&probe, c.servers[0], message),
@@ -467,7 +469,7 @@ fn a_block_that_fills_part_way_sends_the_moved_blocks_and_their_parents_again() 
     // Another writer fills the first server's file to 1436 bytes: 100 bytes of room
     // under the 1536-byte hard limit, for an entry of 24 bytes and one of 36 (each with
     // 16 of header), not one of 100.
-    for (seq, n) in [256, 256, 256, 256, 256, 23].into_iter().enumerate() {
+    for (seq, n) in [256, 256, 256, 256, 256, 19].into_iter().enumerate() {
         let id = AllocId {
             block_id: block,
             client_id: 9999,
@@ -478,6 +480,7 @@ fn a_block_that_fills_part_way_sends_the_moved_blocks_and_their_parents_again() 
             alloc_id: id.as_u128(),
             checksum: allocation_checksum(id, &bytes),
             bytes,
+            group: NO_GROUP,
         };
         assert!(matches!(
             ask(&probe, c.servers[0], message),

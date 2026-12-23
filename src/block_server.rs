@@ -47,7 +47,7 @@ mod seal;
 mod sealed;
 
 use jobs::Disk;
-use open::OpenBlock;
+use open::{OpenBlock, UNKNOWN_GROUP};
 use reads::Reads;
 use scrub::{Scrub, ToScrub};
 use seal::{BuildJob, FetchJob};
@@ -65,8 +65,6 @@ pub struct BlockServerConfig {
     pub max_allocation: u32,
     /// The raw size of a chunk in a sealed block.
     pub chunk_size: u32,
-    /// How long a block stays open before the server asks for it to be sealed.
-    pub max_open_age: Duration,
     /// Whether a write is synced to disk before it is acknowledged.
     pub sync_writes: bool,
     /// How often the server sends the lookup service a heartbeat, and how often it
@@ -92,8 +90,8 @@ pub struct BlockServerConfig {
 }
 
 impl Default for BlockServerConfig {
-    /// 32 MiB soft and 36 MiB hard limits, 1 MiB allocations, 32 KiB chunks, blocks
-    /// open for 10 minutes, synced writes, a heartbeat a second, a retry a second, up
+    /// 32 MiB soft and 36 MiB hard limits, 1 MiB allocations, 32 KiB chunks,
+    /// synced writes, a heartbeat a second, a retry a second, up
     /// to 256 sealed files open, 10 seconds for the disk worker's job, a scrub of
     /// 16 MiB a second and 4 read workers.
     fn default() -> Self {
@@ -102,7 +100,6 @@ impl Default for BlockServerConfig {
             hard_limit: 36 << 20,
             max_allocation: 1 << 20,
             chunk_size: 32 << 10,
-            max_open_age: Duration::from_secs(600),
             sync_writes: true,
             heartbeat_interval: Duration::from_secs(1),
             retry_interval: Duration::from_secs(1),
@@ -273,7 +270,8 @@ pub(crate) mod files {
     use std::path::{Path, PathBuf};
 
     pub(crate) use super::open::{
-        FileEntry, OpenFile, read_file as read_open, write_file as write_open,
+        FileEntry, OpenFile, file_len as open_file_len, read_file as read_open,
+        write_file as write_open,
     };
 
     use super::{
@@ -560,27 +558,48 @@ impl<H: WorkerHost> BlockServer<H> {
         });
     }
 
-    /// Creates a block. One that existed before this server first registered, or
-    /// that arrives before then, is created incomplete: this server may have held it
-    /// and lost it, with allocations it acknowledged. `None`, no answer, if its name
-    /// cannot be made durable: the server stops.
-    fn new_block(&mut self, block_id: u64, now: Time) -> Option<Message> {
-        if self.blocks.contains_key(&block_id) {
-            return Some(Message::Ok);
-        }
+    /// How much a block has stored in it. It reads nothing: both kinds of block keep what is
+    /// needed in memory.
+    fn measure(&self, block_id: u64) -> Message {
+        let bytes = match self.blocks.get(&block_id) {
+            Some(Block::Open(block)) => block.stored_bytes(),
+            Some(Block::Sealed(block)) => block.stored_bytes(),
+            None => return Message::NotFound,
+        };
+        Message::BlockMeasured { block_id, bytes }
+    }
+
+    /// Creates an open block of `group`. A block that is here already is left as it is.
+    ///
+    /// The new block is marked incomplete if this server may have held it before and lost
+    /// it, along with allocations it acknowledged. That is so for any block older than the
+    /// server's first registration, and until that registration for every block.
+    ///
+    /// Returns `None`, which sends no answer, if the file's name cannot be made durable.
+    /// The server then stops.
+    fn new_block(&mut self, block_id: u64, group: u32) -> Option<Message> {
         let sync = self.config.sync_writes;
+        match self.blocks.get_mut(&block_id) {
+            Some(Block::Open(block)) => {
+                return Some(match in_group(block, group, sync, &mut self.sync_failed) {
+                    Ok(()) => Message::Ok,
+                    Err(reason) => Message::Rejected { reason },
+                });
+            }
+            Some(Block::Sealed(_)) => return Some(Message::Ok),
+            None => {}
+        }
         let path = self.open_path(block_id);
         let io_error = Message::Rejected {
             reason: RejectReason::Io,
         };
         let maybe_held = self.existing_below.is_none_or(|below| block_id < below);
-        let Ok(mut block) = OpenBlock::create(&path, block_id, maybe_held, sync) else {
+        let Ok(block) = OpenBlock::create(&path, block_id, group, maybe_held, sync) else {
             return Some(io_error);
         };
         if !self.sync_names() {
             return None;
         }
-        block.opened_at = Some(now);
         self.blocks.insert(block_id, Block::Open(block));
         Some(Message::Ok)
     }
@@ -604,7 +623,7 @@ impl<H: WorkerHost> BlockServer<H> {
     }
 
     /// Applies the write rules, in order.
-    fn write_to(&mut self, alloc_id: u128, checksum: u32, bytes: &[u8]) -> Message {
+    fn write_to(&mut self, alloc_id: u128, group: u32, checksum: u32, bytes: &[u8]) -> Message {
         let reject = |reason| Message::Rejected { reason };
         let id = AllocId::from_u128(alloc_id);
         // 1. Damaged or too large.
@@ -634,11 +653,17 @@ impl<H: WorkerHost> BlockServer<H> {
         if block.is_frozen() {
             return reject(RejectReason::NotOpen);
         }
-        // 5. Past the hard limit.
+        // 5. Written for another group. The clean-up asks only the partitions of the
+        // block's own group what they use of it, so it would delete this write in use.
+        let sync = self.config.sync_writes;
+        if let Err(reason) = in_group(block, group, sync, &mut self.sync_failed) {
+            return reject(reason);
+        }
+        // 6. Past the hard limit.
         if block.len_with(bytes.len()) > self.config.hard_limit {
             return reject(RejectReason::Full);
         }
-        // 6. Stored, and synced at the sync point before the reply leaves.
+        // 7. Stored, and synced at the sync point before the reply leaves.
         match block.append(id.client_id, id.seq, checksum, bytes) {
             Ok(()) => {
                 let full = block.len() >= self.config.soft_limit;
@@ -779,29 +804,6 @@ impl<H: WorkerHost> BlockServer<H> {
             let _ = std::fs::remove_file(self.sealed_path(block_id));
         }
     }
-
-    /// Asks for blocks that have been open longer than `max_open_age` to be sealed.
-    fn request_seals(&mut self, now: Time, out: &mut Outbox) {
-        let mut due = Vec::new();
-        for (&block_id, block) in &mut self.blocks {
-            let Block::Open(block) = block else { continue };
-            if block.is_frozen() {
-                continue;
-            }
-            let opened = *block.opened_at.get_or_insert(now);
-            let asked = block
-                .seal_requested
-                .is_none_or(|t| now >= t.after(self.config.retry_interval));
-            if now >= opened.after(self.config.max_open_age) && asked {
-                block.seal_requested = Some(now);
-                due.push(block_id);
-            }
-        }
-        for block_id in due {
-            let request = self.request_id();
-            out.send(self.lookup, request, Message::RequestSeal { block_id });
-        }
-    }
 }
 
 impl<H: WorkerHost> std::fmt::Debug for BlockServer<H> {
@@ -834,6 +836,24 @@ impl<H: WorkerHost> BlockServer<H> {
         match self.sync_failed {
             Some(kind) => Err(io::Error::new(kind, "a sync in a handler failed")),
             None => Ok(()),
+        }
+    }
+}
+
+/// Checks that an open block may be written to for `group`. If the block's file cannot be
+/// written or synced, the error is kept in `sync_failed`, which stops the server.
+fn in_group(
+    block: &mut OpenBlock,
+    group: u32,
+    sync: bool,
+    sync_failed: &mut Option<io::ErrorKind>,
+) -> Result<(), RejectReason> {
+    match block.is_of(group, sync) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RejectReason::WrongGroup),
+        Err(err) => {
+            *sync_failed = Some(err.kind());
+            Err(RejectReason::Io)
         }
     }
 }
@@ -909,12 +929,13 @@ impl<H: WorkerHost> Service for BlockServer<H> {
         let from = envelope.from;
         let from_lookup = from == self.lookup;
         let reply = match &envelope.message {
-            Message::NewBlock { block_id } => self.new_block(*block_id, now),
+            Message::NewBlock { block_id, group } => self.new_block(*block_id, *group),
             Message::WriteTo {
                 alloc_id,
+                group,
                 checksum,
                 bytes,
-            } => Some(self.write_to(*alloc_id, *checksum, bytes)),
+            } => Some(self.write_to(*alloc_id, *group, *checksum, bytes)),
             Message::Read {
                 alloc_id,
                 neighbours,
@@ -922,6 +943,7 @@ impl<H: WorkerHost> Service for BlockServer<H> {
                 self.on_read(&envelope, *alloc_id, *neighbours, now, out);
                 None
             }
+            Message::MeasureBlock { block_id } => Some(self.measure(*block_id)),
             Message::Ping { token } => Some(Message::Pong { token: *token }),
             // An answer to a registration this run sent: one delayed from before a
             // restart says nothing about what this run holds.
@@ -1048,7 +1070,6 @@ impl<H: WorkerHost> Service for BlockServer<H> {
             let request = self.request_id();
             out.send(self.lookup, request, Message::Heartbeat);
         }
-        self.request_seals(now, out);
         self.retry_jobs(now, out);
         self.tick_disk(now, out);
         self.tick_reads(now, out);

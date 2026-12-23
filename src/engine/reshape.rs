@@ -353,9 +353,10 @@ enum Copy {
         length: u64,
         checksum: u32,
     },
-    /// The union of the open files at `from`: its flags, and the id and checksum of
-    /// each allocation, in order.
+    /// The union of the open files at `from`. It holds the block's group, the flags, and
+    /// the id and checksum of each allocation in order.
     Open {
+        group: u32,
         from: Vec<PathBuf>,
         frozen: bool,
         incomplete: bool,
@@ -472,8 +473,10 @@ pub(crate) fn run(
                     done.bytes_written += length;
                 }
             }
-            Copy::Open { from, ids, .. } => {
-                let file = union_of(*block_id, from)?;
+            Copy::Open {
+                from, ids, group, ..
+            } => {
+                let file = union_of(*block_id, *group, from)?;
                 if ids_of(&file) != *ids {
                     return Err(invalid_data(format!(
                         "block {block_id}: its open files changed while the reshape ran"
@@ -482,7 +485,7 @@ pub(crate) fn run(
                 for (_, dir) in &target.block_servers {
                     let path = block_files::open_path(dir, *block_id);
                     block_files::write_open(&path, *block_id, &file)?;
-                    done.bytes_written += open_file_len(&file);
+                    done.bytes_written += block_files::open_file_len(&file);
                 }
             }
             Copy::Unwritten => {}
@@ -713,8 +716,9 @@ fn settle_block(
             b.block_id
         )));
     }
-    let union = union_of(b.block_id, &from)?;
+    let union = union_of(b.block_id, b.group, &from)?;
     Ok(Copy::Open {
+        group: b.group,
         ids: ids_of(&union),
         frozen: union.frozen,
         incomplete: union.incomplete,
@@ -722,10 +726,11 @@ fn settle_block(
     })
 }
 
-/// The union of the open files of block `block_id` at `paths`: every allocation any of
-/// them holds whole, frozen if any copy is, incomplete only if every copy is. Two
-/// copies of one allocation that differ are refused.
-fn union_of(block_id: u64, paths: &[PathBuf]) -> io::Result<OpenFile> {
+/// The union of the open files at `paths`, which are copies of block `block_id` of
+/// `group`. It holds every allocation that any copy holds whole. It is frozen if any copy
+/// is, and incomplete only if every copy is. Two copies of one allocation that differ are
+/// refused.
+fn union_of(block_id: u64, group: u32, paths: &[PathBuf]) -> io::Result<OpenFile> {
     let mut union: BTreeMap<(u32, u32), FileEntry> = BTreeMap::new();
     let mut frozen = false;
     let mut incomplete = true;
@@ -749,6 +754,7 @@ fn union_of(block_id: u64, paths: &[PathBuf]) -> io::Result<OpenFile> {
         }
     }
     Ok(OpenFile {
+        group,
         frozen,
         incomplete,
         entries: union.into_values().collect(),
@@ -775,15 +781,6 @@ fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::copy(from, to)?;
     names::created(to);
     std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
-}
-
-/// The bytes of an open file holding `file`'s entries.
-fn open_file_len(file: &OpenFile) -> u64 {
-    16 + file
-        .entries
-        .iter()
-        .map(|e| 16 + e.bytes.len() as u64)
-        .sum::<u64>()
 }
 
 /// The most advanced log among partition `p`'s members': the later epoch of the last
@@ -917,6 +914,7 @@ fn verify(
                     }
                 }
                 Copy::Open {
+                    group,
                     frozen,
                     incomplete,
                     ids,
@@ -924,7 +922,8 @@ fn verify(
                 } => {
                     let path = block_files::open_path(dir, *block_id);
                     let file = block_files::read_open(&path, *block_id)?;
-                    if file.frozen != *frozen
+                    if file.group != *group
+                        || file.frozen != *frozen
                         || file.incomplete != *incomplete
                         || ids_of(&file) != *ids
                     {

@@ -1,7 +1,7 @@
 //! The open block file: a header, then entries appended in the order they arrive.
 //!
 //! ```text
-//! header:  [magic: 4 bytes] [version: u16] [flags: u16] [block_id: u64]
+//! header:  [magic: 4 bytes] [version: u16] [flags: u16] [block_id: u64] [group: u32]
 //! entry:   [client_id: u32] [seq: u32] [length: u32] [checksum: u32] [bytes]
 //! ```
 //!
@@ -13,6 +13,11 @@
 //! server lost the block, or damage was found in it. After a crash,
 //! [`OpenBlock::recover`] rebuilds the index and truncates the file at the first entry
 //! that is incomplete or fails its checksum.
+//!
+//! A group is a set of partitions that share block files. Only the partitions of the
+//! block's group may write to it. Two kinds of file do not know their group and hold
+//! `UNKNOWN_GROUP`. A block created by a freeze takes no writes, so it needs none. A file
+//! torn while it was created takes the group of the first client that names one.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -21,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::service::{FileSync, names};
-use crate::wire::{AllocId, Time, allocation_checksum};
+use crate::wire::{AllocId, allocation_checksum, chunk};
 
 const MAGIC: [u8; 4] = *b"DBOB";
 const VERSION: u16 = 1;
@@ -29,7 +34,13 @@ const FROZEN: u16 = 1;
 const INCOMPLETE: u16 = 2;
 
 /// The bytes before the first entry.
-pub(crate) const HEADER_LEN: u64 = 16;
+pub(crate) const HEADER_LEN: u64 = 20;
+
+/// The group of a block whose own is not known.
+pub(crate) const UNKNOWN_GROUP: u32 = u32::MAX;
+
+/// The offset of the group in the header.
+const GROUP_AT: usize = 16;
 
 /// The bytes before an entry's allocation bytes.
 pub(crate) const ENTRY_HEADER_LEN: u64 = 16;
@@ -58,23 +69,20 @@ pub(crate) struct OpenBlock {
     /// second handle.
     sync: FileSync,
     index: HashMap<(u32, u32), Entry>,
+    group: u32,
     frozen: bool,
     incomplete: bool,
-    /// When the block was created, or when the server first ticked after recovering
-    /// it. Not kept in the file.
-    pub(crate) opened_at: Option<Time>,
-    /// When the server last asked for the block to be sealed.
-    pub(crate) seal_requested: Option<Time>,
 }
 
 impl OpenBlock {
-    /// Creates the file for an empty block, incomplete if this server may have held
-    /// the block before. Fails if the file exists. The incomplete mark is in the
+    /// Creates the file for an empty block of `group`, incomplete if this server may
+    /// have held the block before. Fails if the file exists. The incomplete mark is in the
     /// header's one write, so no crash leaves the block without it. The file is synced;
     /// its name is durable only once the caller has synced the directory.
     pub(crate) fn create(
         path: &Path,
         block_id: u64,
+        group: u32,
         incomplete: bool,
         sync: bool,
     ) -> io::Result<Self> {
@@ -85,7 +93,7 @@ impl OpenBlock {
             .create_new(true)
             .open(path)?;
         names::created(path);
-        if let Err(err) = file.write_all(&header_with(block_id, flags)) {
+        if let Err(err) = file.write_all(&header(block_id, flags, group)) {
             drop(file);
             let _ = std::fs::remove_file(path);
             return Err(err);
@@ -97,7 +105,7 @@ impl OpenBlock {
             file,
             HEADER_LEN,
             HashMap::new(),
-            flags,
+            (flags, group),
             sync,
         )
         .and_then(|mut block| block.sync_whole(sync).map(|()| block));
@@ -107,14 +115,13 @@ impl OpenBlock {
         block
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &Path,
         block_id: u64,
         file: File,
         len: u64,
         index: HashMap<(u32, u32), Entry>,
-        flags: u16,
+        (flags, group): (u16, u32),
         sync: bool,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -122,10 +129,9 @@ impl OpenBlock {
             file,
             sync: FileSync::open(path, len, sync)?,
             index,
+            group,
             frozen: flags & FROZEN != 0,
             incomplete: flags & INCOMPLETE != 0,
-            opened_at: None,
-            seal_requested: None,
         })
     }
 
@@ -139,7 +145,8 @@ impl OpenBlock {
     /// Any cut marks the block incomplete. A torn append looks like a damaged length
     /// field that runs past the end of the file, and that damage may cut acknowledged
     /// allocations, so the two are not told apart. A file torn while being created may
-    /// have been meant to be incomplete, so it is made incomplete too.
+    /// have been meant to be incomplete, so it is made incomplete too. Its group is lost,
+    /// and the first client that names one sets it.
     pub(crate) fn recover(path: &Path, block_id: u64, sync: bool) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
@@ -148,28 +155,20 @@ impl OpenBlock {
         if (bytes.len() as u64) < HEADER_LEN {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
-            file.write_all(&header_with(block_id, INCOMPLETE))?;
+            file.write_all(&header(block_id, INCOMPLETE, UNKNOWN_GROUP))?;
             let mut block = Self::new(
                 path,
                 block_id,
                 file,
                 HEADER_LEN,
                 HashMap::new(),
-                INCOMPLETE,
+                (INCOMPLETE, UNKNOWN_GROUP),
                 sync,
             )?;
             block.sync_opened(sync)?;
             return Ok(block);
         }
-        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-        let mut expected = header(block_id);
-        expected[6..8].copy_from_slice(&flags.to_le_bytes());
-        if bytes[..HEADER_LEN as usize] != expected || flags & !(FROZEN | INCOMPLETE) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} has a bad header", path.display()),
-            ));
-        }
+        let (flags, group) = read_header(path, block_id, &bytes)?;
 
         let mut index = HashMap::new();
         let mut pos = HEADER_LEN as usize;
@@ -196,7 +195,15 @@ impl OpenBlock {
         if pos < bytes.len() || damaged {
             file.set_len(pos as u64)?;
         }
-        let mut block = Self::new(path, block_id, file, pos as u64, index, flags, sync)?;
+        let mut block = Self::new(
+            path,
+            block_id,
+            file,
+            pos as u64,
+            index,
+            (flags, group),
+            sync,
+        )?;
         block.sync_opened(sync)?;
         Ok(block)
     }
@@ -246,6 +253,22 @@ impl OpenBlock {
         self.sync.synced()
     }
 
+    /// Whether the block belongs to `group`. A block that does not know its group takes
+    /// `group` as its own, and writes it to the file and syncs it. A frozen one does not:
+    /// it takes no writes, so any group will do.
+    pub(crate) fn is_of(&mut self, group: u32, sync: bool) -> io::Result<bool> {
+        if self.group == UNKNOWN_GROUP {
+            if self.frozen {
+                return Ok(true);
+            }
+            self.file.seek(SeekFrom::Start(GROUP_AT as u64))?;
+            self.file.write_all(&group.to_le_bytes())?;
+            self.sync_whole(sync)?;
+            self.group = group;
+        }
+        Ok(self.group == group)
+    }
+
     pub(crate) fn is_frozen(&self) -> bool {
         self.frozen
     }
@@ -289,6 +312,12 @@ impl OpenBlock {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// The bytes its allocations will take in the sealed file's chunks.
+    pub(crate) fn stored_bytes(&self) -> u64 {
+        let lengths = self.index.values().map(|e| u64::from(e.length));
+        lengths.map(|len| len + chunk::PER_ALLOCATION).sum()
     }
 
     /// The file's length in bytes.
@@ -396,6 +425,7 @@ pub(crate) struct FileEntry {
 /// What an open block's file holds, as [`OpenBlock::recover`] would find it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenFile {
+    pub(crate) group: u32,
     pub(crate) frozen: bool,
     /// Marked incomplete, or found cut or damaged, which recovery would mark.
     pub(crate) incomplete: bool,
@@ -411,20 +441,13 @@ pub(crate) fn read_file(path: &Path, block_id: u64) -> io::Result<OpenFile> {
     let bytes = std::fs::read(path)?;
     if (bytes.len() as u64) < HEADER_LEN {
         return Ok(OpenFile {
+            group: UNKNOWN_GROUP,
             frozen: false,
             incomplete: true,
             entries: Vec::new(),
         });
     }
-    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let mut expected = header(block_id);
-    expected[6..8].copy_from_slice(&flags.to_le_bytes());
-    if bytes[..HEADER_LEN as usize] != expected || flags & !(FROZEN | INCOMPLETE) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} has a bad header", path.display()),
-        ));
-    }
+    let (flags, group) = read_header(path, block_id, &bytes)?;
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
     let mut pos = HEADER_LEN as usize;
@@ -442,6 +465,7 @@ pub(crate) fn read_file(path: &Path, block_id: u64) -> io::Result<OpenFile> {
         pos = start + entry.length as usize;
     }
     Ok(OpenFile {
+        group,
         frozen: flags & FROZEN != 0,
         incomplete: flags & INCOMPLETE != 0 || pos < bytes.len(),
         entries,
@@ -449,7 +473,7 @@ pub(crate) fn read_file(path: &Path, block_id: u64) -> io::Result<OpenFile> {
 }
 
 /// Writes a new open file for block `block_id` at `path`, holding `file`'s entries in
-/// order, with its flags, synced. Fails if the file exists.
+/// order, with its group and flags, synced. Fails if the file exists.
 pub(crate) fn write_file(path: &Path, block_id: u64, file: &OpenFile) -> io::Result<()> {
     let mut flags = 0;
     if file.frozen {
@@ -458,7 +482,7 @@ pub(crate) fn write_file(path: &Path, block_id: u64, file: &OpenFile) -> io::Res
     if file.incomplete {
         flags |= INCOMPLETE;
     }
-    let mut bytes = header_with(block_id, flags).to_vec();
+    let mut bytes = header(block_id, flags, file.group).to_vec();
     for e in &file.entries {
         bytes.extend_from_slice(&e.client_id.to_le_bytes());
         bytes.extend_from_slice(&e.seq.to_le_bytes());
@@ -472,16 +496,39 @@ pub(crate) fn write_file(path: &Path, block_id: u64, file: &OpenFile) -> io::Res
     out.sync_all()
 }
 
-fn header(block_id: u64) -> [u8; HEADER_LEN as usize] {
-    header_with(block_id, 0)
+/// The bytes of an open file holding `file`'s entries.
+pub(crate) fn file_len(file: &OpenFile) -> u64 {
+    let entry = |e: &FileEntry| ENTRY_HEADER_LEN + e.bytes.len() as u64;
+    HEADER_LEN + file.entries.iter().map(entry).sum::<u64>()
 }
 
-fn header_with(block_id: u64, flags: u16) -> [u8; HEADER_LEN as usize] {
+/// Reads the flags and the group from the header at the start of `bytes`, which must hold
+/// at least `HEADER_LEN` bytes. Fails with `InvalidData` if it is not the header of
+/// `block_id`. `path` names the file in the error.
+fn read_header(path: &Path, block_id: u64, bytes: &[u8]) -> io::Result<(u16, u32)> {
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let group = bytes[GROUP_AT..HEADER_LEN as usize]
+        .try_into()
+        .expect("four bytes");
+    let group = u32::from_le_bytes(group);
+    if bytes[..HEADER_LEN as usize] != header(block_id, flags, group)
+        || flags & !(FROZEN | INCOMPLETE) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} has a bad header", path.display()),
+        ));
+    }
+    Ok((flags, group))
+}
+
+fn header(block_id: u64, flags: u16, group: u32) -> [u8; HEADER_LEN as usize] {
     let mut out = [0u8; HEADER_LEN as usize];
     out[..4].copy_from_slice(&MAGIC);
     out[4..6].copy_from_slice(&VERSION.to_le_bytes());
     out[6..8].copy_from_slice(&flags.to_le_bytes());
     out[8..16].copy_from_slice(&block_id.to_le_bytes());
+    out[GROUP_AT..].copy_from_slice(&group.to_le_bytes());
     out
 }
 

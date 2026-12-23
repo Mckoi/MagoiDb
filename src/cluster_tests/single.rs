@@ -193,7 +193,13 @@ fn a_block_cut_back_by_a_power_loss_is_sealed() {
 /// still reads.
 #[test]
 fn damage_to_the_only_sealed_copy_loses_the_block() {
-    let mut c = single_with("single_damage", aging());
+    let mut c = SimCluster::new(
+        "single_damage",
+        SimConfig::default(),
+        1,
+        tiny_server_config(),
+        aging(single_lookup_config()),
+    );
     let mut store = uncached(&mut c);
     let probe = c.endpoint();
     let written = write_some(&mut store, 40, 100, 24);
@@ -226,7 +232,7 @@ fn damage_to_the_only_sealed_copy_loses_the_block() {
     let header = std::fs::read(&open).unwrap();
     let flags = u16::from_le_bytes([header[6], header[7]]);
     assert_eq!(flags & 3, 3, "an empty block, frozen and marked incomplete");
-    assert_eq!(header.len(), 16, "the open file holds no allocation");
+    assert_eq!(header.len(), 20, "the open file holds no allocation");
 
     let reader = uncached(&mut c);
     let (lost, kept): (Written, Written) = written

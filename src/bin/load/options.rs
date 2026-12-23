@@ -46,6 +46,8 @@ pub(crate) struct Options {
     pub(crate) dir: PathBuf,
     pub(crate) sync: bool,
     pub(crate) sync_thread: bool,
+    /// How often the sweeper looks for new versions, or `None` for no sweeper.
+    pub(crate) sweep: Option<Duration>,
     pub(crate) scrub_rate: u64,
     pub(crate) read_workers: usize,
     pub(crate) rows: Option<Vec<u64>>,
@@ -70,6 +72,7 @@ impl Options {
             dir: std::env::temp_dir(),
             sync: true,
             sync_thread: false,
+            sweep: None,
             scrub_rate: BlockServerConfig::default().scrub_rate,
             read_workers: BlockServerConfig::default().read_workers,
             rows: None,
@@ -101,6 +104,13 @@ impl Options {
                         .filter(|s| *s > 0.0)
                         .ok_or(format!("bad --seconds {s}"))?;
                     options.seconds = Some(seconds);
+                }
+                "--sweep" => {
+                    let s = value("--sweep")?;
+                    let seconds = s.parse::<f64>().ok();
+                    let every = seconds.and_then(|s| Duration::try_from_secs_f64(s).ok());
+                    let every = every.filter(|d| !d.is_zero());
+                    options.sweep = Some(every.ok_or(format!("bad --sweep {s}"))?);
                 }
                 "--mib" => options.mib = Some(number(&value("--mib")?)?),
                 "--rows" => {
@@ -256,7 +266,7 @@ fn print_machine(options: &Options) {
         _ => options.dir.clone(),
     };
     println!(
-        "{} {}, {cpus} hardware threads, {} build, syncing {}, sync thread {}, {} read workers, \
+        "{} {}, {cpus} hardware threads, {} build, syncing {}, sync thread {}, {} read workers, sweeper {}, \
          open pool {}, data under {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -268,6 +278,10 @@ fn print_machine(options: &Options) {
         if options.sync { "on" } else { "OFF" },
         if options.sync_thread { "ON" } else { "off" },
         options.read_workers,
+        match options.sweep {
+            Some(every) => format!("every {every:?}"),
+            None => "off".to_string(),
+        },
         options.local_config().lookup.open_pool_size,
         dir.display()
     );

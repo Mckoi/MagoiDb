@@ -77,6 +77,7 @@ The only way to change a system's shape is to stop it and reshape it into a new 
 | `lookup/` | The lookup service's journal, `lookup.journal` |
 | `block-0`, `block-1`, ... | One directory per block server |
 | `partition-0`, `partition-1`, ... | One directory per partition server |
+| `reclaim/` | What the sweeper has found out about the use of space (section 8). It can be deleted while the system is stopped, and is made again. |
 
 In a **block server's** directory:
 
@@ -92,7 +93,7 @@ In a **partition server's** directory:
 | File | Contents |
 | --- | --- |
 | `<partition id>.log` | The partition's recent commit log entries |
-| `<partition id>.old` | Older entries, 45 bytes each. It appears once the log has held 16,384 entries, takes all but the latest 8,192 or so, and only ever grows. |
+| `<partition id>.old` | Older entries, 69 bytes each. It appears once the log has held 16,384 entries, takes all but the latest 8,192 or so, and only ever grows. |
 | `<partition id>.tmp` | A log part way through being created or rewritten. The server deletes it or puts it in place on its next start. |
 
 Always copy a partition's `.log`, `.old`, and `.tmp` files together. A `.log` without its `.old` stops the partition server from starting.
@@ -243,5 +244,35 @@ Reshaping a damaged single system does not repair it:
 - **Whole shapes only** as the source or target of a reshape.
 - **No recovery from `.corrupt` files**, even where parts of them are sound.
 - **No notice that a service has stopped.** Clients see timeouts.
-- **Commit history only grows.** Each commit adds 45 bytes to its partition's `.old` file, permanently, because every version stays readable. Space is not reclaimed yet.
+- **Commit history only grows.** Each commit adds 69 bytes to its partition's `.old` file, permanently, because every version stays readable. Space is not reclaimed yet.
 - **Bulk loads with syncing off can run out of open files.** A block's file stays open until it is sealed, and each block server seals one block at a time. While writing 40 GiB to a single system with syncing off, at about 190 MiB/s (`load write-data --servers 1 --no-sync`, on an older laptop), about 1,020 files were open when writes failed at the process limit of 1,024. Raise the limit for such loads, for example with `ulimit -n 65536`. With syncing on, writes are far slower than sealing.
+
+## 8. What the space is used for
+
+`admin space DIR` prints it for a stopped system. It starts the system, looks at every version it has not seen before, and stops the system again. On a system with a long history the first run can take long. Later runs look only at what is new.
+
+```text
+$ admin space data
+one copy of the data; every version is kept
+partition db (group 1): the newest version uses 208 bytes; 5 of 5 versions looked at
+group 1:
+  used by the newest versions          208 bytes
+  used by older versions alone         208 bytes
+  not used, may still be committed       0 bytes
+  not used                               0 bytes
+```
+
+A *group* is a set of partitions that share block files. There is one group by default. Each size counts one copy of the data, so a system with three copies uses three times as much disk.
+
+| Line | Meaning |
+| --- | --- |
+| used by the newest versions | The data as it is now |
+| used by older versions alone | Data that was changed or deleted since. It stays because every version stays readable. |
+| not used, may still be committed | Data that no version uses, in blocks written to in the last 24 hours. A transaction or an upload that is still open may have written it. |
+| not used | Data that no version uses and no transaction can use any more. Nothing gives this space back yet. |
+| waiting: ... | Printed when a group could not be looked at, with the reason. The other lines are then from the last time. |
+| STOPPED by a fault: ... | A block in use was missing from the records of what is in use. Report it: this is a fault in the program. The data itself is not affected. |
+
+**On a running system** the same report comes from `Engine::space()`, which returns the last one made, and `Engine::space_now()`, which makes a new one.
+
+The background thread that does this is the *sweeper*. `LocalConfig::reclaim` holds its settings, and `enabled: false` turns it off. It looks for new versions once a minute. Its files are in `reclaim/`. They are 20 bytes for each block that a version added, and a commit of one row adds some 5 to 10 blocks. While data is being written, it adds one entry an hour to the log of each partition.

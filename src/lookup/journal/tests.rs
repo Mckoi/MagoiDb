@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::test_support::TempDir;
+use crate::wire::{NO_GROUP, Time};
 
 fn records() -> Vec<Record> {
     vec![
@@ -10,10 +11,14 @@ fn records() -> Vec<Record> {
         Record::BlockCreated {
             block_id: 1,
             servers: vec![NodeId(1), NodeId(2), NodeId(3)],
+            group: NO_GROUP,
+            at: Time(0),
         },
         Record::BlockCreated {
             block_id: 2,
             servers: vec![NodeId(2), NodeId(3), NodeId(1)],
+            group: NO_GROUP,
+            at: Time(0),
         },
         Record::SealStarted { block_id: 1 },
         Record::ClientIdsReserved { upto: 128 },
@@ -45,6 +50,8 @@ fn records() -> Vec<Record> {
                     max_branch_entries: 4,
                     max_root_entries: 4,
                 },
+                group: 3,
+                line: 9,
             },
             members: vec![NodeId(500), NodeId(501), NodeId(502)],
         },

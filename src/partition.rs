@@ -403,6 +403,7 @@ impl<H: WorkerHost> PartitionServer<H> {
     fn start_worker(&self, meta: &PartitionMeta) -> NodeId {
         let factory = self.registry.factory(&meta.kind);
         let lookup = self.lookup;
+        let group = meta.group;
         let mut tree = tree_config(meta.caps);
         tree.memory_budget = self.config.worker_memory_budget;
         let client = ClientConfig {
@@ -414,6 +415,7 @@ impl<H: WorkerHost> PartitionServer<H> {
         self.host.start(Box::new(move |jobs, blocks| {
             let setup = worker::WorkerSetup {
                 lookup,
+                group,
                 tree,
                 client,
                 evaluate_timeout,
@@ -445,6 +447,38 @@ impl<H: WorkerHost> PartitionServer<H> {
                 },
             },
             Ok(_) => Message::NotFound,
+            Err(reply) => *reply,
+        }
+    }
+
+    /// The committed entries from `from` on, as many as one reply holds.
+    fn on_get_entries(&self, partition_id: u64, from: u64) -> Message {
+        match self.ready_primary(partition_id) {
+            Ok((p, primary)) => {
+                let head = primary.commit;
+                let to = head.min(from.max(1).saturating_add(ENTRIES_AT_ONCE - 1));
+                match p.log.read_entries(from, to) {
+                    Ok(entries) => Message::Entries { head, entries },
+                    Err(_) => Message::Rejected {
+                        reason: RejectReason::Io,
+                    },
+                }
+            }
+            Err(reply) => *reply,
+        }
+    }
+
+    /// Answers with the version that was the newest at `time`, which is the last committed
+    /// entry added at that time or before. Answers `NotFound` if there was none.
+    fn on_get_version(&self, partition_id: u64, time: Time) -> Message {
+        match self.ready_primary(partition_id) {
+            Ok((p, primary)) => match p.log.index_at(time, primary.commit) {
+                Ok(0) => Message::NotFound,
+                Ok(index) => self.on_get_entry(partition_id, index),
+                Err(_) => Message::Rejected {
+                    reason: RejectReason::Io,
+                },
+            },
             Err(reply) => *reply,
         }
     }
@@ -626,7 +660,13 @@ impl<H: WorkerHost> PartitionServer<H> {
             primary.reject(&p.log, &request, CommitRejection::UnknownBase, now, out);
             return;
         }
-        // 6. A base out of date for too long.
+        // 6. Its blocks belong to another group. That group's clean-up would not ask this
+        // partition whether it uses them, and would delete them.
+        if request.group != p.log.meta().group {
+            primary.reject(&p.log, &request, CommitRejection::WrongGroup, now, out);
+            return;
+        }
+        // 7. A base out of date for too long.
         let head_root = p.log.root_at(primary.commit);
         if primary.base_age(request.base_index, request.base_root, head_root, now)
             > Some(self.config.max_base_age)
@@ -634,20 +674,76 @@ impl<H: WorkerHost> PartitionServer<H> {
             primary.reject(&p.log, &request, CommitRejection::BaseTooOld, now, out);
             return;
         }
-        // 7. A full queue.
+        // 8. A full queue.
         if primary.queue.len() >= self.config.max_queue {
             primary.reject(&p.log, &request, CommitRejection::Busy, now, out);
             return;
         }
-        // 8. Queued.
+        // 9. Queued.
         let partition_id = request.partition_id;
         primary.heard(request.commit_id, true, now);
         primary.queue.push_back(request);
         self.drive_queue(partition_id, now, out);
     }
 
-    /// Starts evaluating the next queued commit of `partition_id`, if the one before is
-    /// committed.
+    /// The lookup service asks for the line `line` in the partition's log. It is answered
+    /// if a committed entry holds that line, and asks again if not.
+    fn on_move_line(
+        &mut self,
+        from: NodeId,
+        request_id: u64,
+        (partition_id, epoch, line): (u64, u64, u64),
+        now: Time,
+        out: &mut Outbox,
+    ) {
+        let Some(p) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        let Some(primary) = &mut p.primary else {
+            return;
+        };
+        if primary.epoch != epoch || !primary.is_ready() {
+            return;
+        }
+        let committed = p.log.line_at(primary.commit).unwrap_or(0);
+        if committed >= line {
+            let line = committed;
+            out.send(from, request_id, Message::LineMoved { partition_id, line });
+            return;
+        }
+        primary.line = primary.line.max(line);
+        self.drive_queue(partition_id, now, out);
+    }
+
+    /// Adds the entry that moves the line, if a line is asked for that the log does not
+    /// hold. Returns whether it added one.
+    fn append_line(&mut self, partition_id: u64, now: Time, out: &mut Outbox) -> bool {
+        let Some(p) = self.partitions.get_mut(&partition_id) else {
+            return false;
+        };
+        let Some(primary) = &mut p.primary else {
+            return false;
+        };
+        if primary.line <= p.log.last().line {
+            return false;
+        }
+        let entry = crate::wire::LogEntry {
+            line: primary.line,
+            ..p.log.next_entry(primary.epoch, now)
+        };
+        if p.log.append(&[entry]).is_err() {
+            // The commits go on, and the next one tries again.
+            return false;
+        }
+        primary.current = Some(Current::Line { index: entry.index });
+        self.replicate_new_entry(partition_id, now, out);
+        self.advance_commit(partition_id, now, out);
+        true
+    }
+
+    /// Goes on to the next piece of work of `partition_id`, if the one before is done. An
+    /// entry that moves the line comes first, so that no commit is being evaluated when it
+    /// is added. Then the next queued commit is evaluated.
     fn drive_queue(&mut self, partition_id: u64, now: Time, out: &mut Outbox) {
         let Some(p) = self.partitions.get_mut(&partition_id) else {
             return;
@@ -658,6 +754,15 @@ impl<H: WorkerHost> PartitionServer<H> {
         if !primary.is_ready() || primary.current.is_some() {
             return;
         }
+        if self.append_line(partition_id, now, out) {
+            return;
+        }
+        let Some(p) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        let Some(primary) = &mut p.primary else {
+            return;
+        };
         let (Some(worker), Some(commit)) = (primary.worker, primary.queue.pop_front()) else {
             return;
         };
@@ -719,10 +824,9 @@ impl<H: WorkerHost> PartitionServer<H> {
             }
         };
         let entry = crate::wire::LogEntry {
-            index: p.log.len() + 1,
-            epoch: primary.epoch,
             commit_id: commit.commit_id,
             root,
+            ..p.log.next_entry(primary.epoch, now)
         };
         if p.log.append(&[entry]).is_err() {
             primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
@@ -827,9 +931,7 @@ impl<H: WorkerHost> PartitionServer<H> {
         if let Some(worker) = primary.worker {
             self.host.stop(worker);
         }
-        let current = primary.current.map(|c| match c {
-            Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => commit,
-        });
+        let current = primary.current.and_then(Current::commit);
         let searched = primary.searches.into_iter().map(|(commit, _)| commit);
         for commit in current.into_iter().chain(primary.queue).chain(searched) {
             out.send(commit.client, commit.request_id, Message::NotPrimary);
@@ -907,9 +1009,15 @@ struct Commit {
     base_index: u64,
     base_root: Option<u128>,
     root: Option<u128>,
+    /// The group its blocks were written for.
+    group: u32,
 }
 
-/// The commit a primary is working on. Only one at a time.
+/// The most entries one `Entries` holds.
+const ENTRIES_AT_ONCE: u64 = 4096;
+
+/// What a primary is working on: a commit, or an entry that moves the line. Only one at a
+/// time.
 #[derive(Debug)]
 enum Current {
     /// Sent to the worker as `job`.
@@ -921,6 +1029,24 @@ enum Current {
     },
     /// In the log at `index`, not yet committed.
     Appended { commit: Commit, index: u64 },
+    /// The entry at `index` moves the line, and is not yet committed.
+    Line { index: u64 },
+}
+
+impl Current {
+    fn commit(self) -> Option<Commit> {
+        match self {
+            Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => Some(commit),
+            Current::Line { .. } => None,
+        }
+    }
+
+    fn commit_mut(&mut self) -> Option<&mut Commit> {
+        match self {
+            Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => Some(commit),
+            Current::Line { .. } => None,
+        }
+    }
 }
 
 impl<H: WorkerHost> Drop for PartitionServer<H> {
@@ -1078,6 +1204,13 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 partition_id,
                 promise,
             } => self.on_stale(partition_id, promise, out),
+            Message::MoveLine {
+                partition_id,
+                epoch,
+                line,
+            } if from == self.lookup => {
+                self.on_move_line(from, request_id, (partition_id, epoch, line), now, out);
+            }
             Message::GetHead { partition_id } => {
                 out.send(from, request_id, self.on_get_head(partition_id));
             }
@@ -1085,6 +1218,15 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 partition_id,
                 index,
             } => out.send(from, request_id, self.on_get_entry(partition_id, index)),
+            Message::GetEntries {
+                partition_id,
+                from: first,
+            } => {
+                out.send(from, request_id, self.on_get_entries(partition_id, first));
+            }
+            Message::GetVersion { partition_id, time } => {
+                out.send(from, request_id, self.on_get_version(partition_id, time));
+            }
             Message::Commit {
                 partition_id,
                 epoch,
@@ -1092,6 +1234,9 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 base_index,
                 base_root,
                 root,
+                group,
+                // Not checked yet: no block is deleted, so none can be missing.
+                oldest: _,
             } => {
                 let commit = Commit {
                     partition_id,
@@ -1102,6 +1247,7 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                     base_index,
                     base_root,
                     root,
+                    group,
                 };
                 self.on_commit(commit, now, out);
             }

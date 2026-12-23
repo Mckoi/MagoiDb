@@ -175,6 +175,11 @@ fn every_other_outcome_has_its_code_and_flags() {
             false,
         ),
         (
+            rejected(CommitRejection::WrongGroup),
+            Code::CommitRefused,
+            false,
+        ),
+        (
             engine::Error::Partition(PartitionError::Unavailable),
             Code::Unavailable,
             true,

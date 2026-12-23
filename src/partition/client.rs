@@ -6,10 +6,11 @@
 //!
 //! ```text
 //! head = partitions.head("users-db")
+//! store.begin_work(info.group)
 //! tree = BTree::open(store, head.root, tree_config(info.caps))
 //! ... read and edit the tree, including the write set if the type has one ...
 //! root = tree.flush()
-//! new_head = partitions.commit("users-db", head, root)
+//! new_head = partitions.commit("users-db", head, root, tree.store().written())
 //! tree.reopen(new_head.root)       // it may be a merged root, not the one sent
 //! ```
 
@@ -17,10 +18,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use crate::block_store::BlockKey;
+use crate::block_store::{BlockKey, Written};
 use crate::btree::BTreeError;
 use crate::transport::Endpoint;
-use crate::wire::{CommitRejection, Message, NodeId, Time, TreeCaps, decode_frame, encode_frame};
+use crate::wire::{
+    CommitRejection, LogEntry, Message, NodeId, Time, TreeCaps, decode_frame, encode_frame,
+};
 
 /// The first pause while a partition has no primary: it doubles after each, up to half
 /// the `request_timeout`.
@@ -98,6 +101,8 @@ pub struct PartitionInfo {
     pub id: u64,
     pub kind: String,
     pub caps: TreeCaps,
+    /// The group the partition belongs to. Its trees are written to blocks of that group.
+    pub group: u32,
 }
 
 /// A commit whose outcome is not known. [`resume`](PartitionClient::resume) sends it
@@ -106,8 +111,15 @@ pub struct PartitionInfo {
 pub struct PendingCommit {
     name: String,
     commit_id: u64,
+    /// Boxed to keep the errors that hold a `PendingCommit` small.
+    proposed: Box<Proposed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Proposed {
     base: Head,
     root: Option<BlockKey>,
+    written: Written,
 }
 
 impl PendingCommit {
@@ -122,7 +134,7 @@ impl PendingCommit {
 
     /// The root the commit proposed.
     pub fn root(&self) -> Option<BlockKey> {
-        self.root
+        self.proposed.root
     }
 }
 
@@ -305,6 +317,40 @@ impl<E: Endpoint> PartitionClient<E> {
             partition_id: id,
             index,
         };
+        self.ask_entry(name, message)
+    }
+
+    /// The version that was the newest at `time`, which is the last committed entry added at
+    /// that time or before. Fails with `NotFound` if there was none.
+    pub fn version_at(&mut self, name: &str, time: Time) -> Result<Head, PartitionError> {
+        self.ask_entry(name, |id| Message::GetVersion {
+            partition_id: id,
+            time,
+        })
+    }
+
+    /// The committed entries from the index `from` on, as many as one reply holds, and the
+    /// index of the last committed one.
+    pub fn entries(
+        &mut self,
+        name: &str,
+        from: u64,
+    ) -> Result<(Vec<LogEntry>, u64), PartitionError> {
+        let message = |id| Message::GetEntries {
+            partition_id: id,
+            from,
+        };
+        match self.ask_primary(name, message)? {
+            Message::Entries { head, entries } => Ok((entries, head)),
+            _ => Err(PartitionError::Unavailable),
+        }
+    }
+
+    fn ask_entry(
+        &mut self,
+        name: &str,
+        message: impl Fn(u64) -> Message,
+    ) -> Result<Head, PartitionError> {
         match self.ask_primary(name, message)? {
             Message::Entry { index, root } => Ok(Head {
                 index,
@@ -318,12 +364,16 @@ impl<E: Endpoint> PartitionClient<E> {
     /// Asks for `root`, built on `base`, to be added, and returns the new head. Its
     /// root may be a merged one, not `root`: the caller continues from it.
     ///
+    /// `written` says what the block client wrote for the commit since its work began. The
+    /// primary refuses the commit if that was for another group than the partition's.
+    ///
     /// A `root` equal to the base's is answered at once with the base.
     pub fn commit(
         &mut self,
         name: &str,
         base: Head,
         root: Option<BlockKey>,
+        written: Written,
     ) -> Result<Head, CommitError> {
         if root == base.root {
             return Ok(base);
@@ -337,8 +387,11 @@ impl<E: Endpoint> PartitionClient<E> {
         let pending = PendingCommit {
             name: name.to_string(),
             commit_id: (u64::from(client_id) << 32) | u64::from(seq),
-            base,
-            root,
+            proposed: Box::new(Proposed {
+                base,
+                root,
+                written,
+            }),
         };
         self.resume(pending)
     }
@@ -398,13 +451,16 @@ impl<E: Endpoint> PartitionClient<E> {
                     }
                 },
             };
+            let proposed = &pending.proposed;
             let message = Message::Commit {
                 partition_id,
                 epoch,
                 commit_id: pending.commit_id,
-                base_index: pending.base.index,
-                base_root: wire_root(pending.base.root),
-                root: wire_root(pending.root),
+                base_index: proposed.base.index,
+                base_root: wire_root(proposed.base.root),
+                root: wire_root(proposed.root),
+                group: proposed.written.group,
+                oldest: proposed.written.oldest,
             };
             if sent_to != Some((primary, epoch)) {
                 sent.clear();
@@ -486,6 +542,7 @@ impl<E: Endpoint> PartitionClient<E> {
                 partition_id,
                 kind,
                 caps,
+                group,
                 epoch,
                 primary,
                 ..
@@ -495,6 +552,7 @@ impl<E: Endpoint> PartitionClient<E> {
                         id: partition_id,
                         kind,
                         caps,
+                        group,
                     },
                     epoch,
                     primary,

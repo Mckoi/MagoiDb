@@ -118,6 +118,8 @@ fn the_only_member_losing_power_just_after_a_sync_has_told_no_client_of_what_fol
         base_index: b.head.index,
         base_root: b.head.root.map(|k| k.as_u128()),
         root: second_root.map(|k| k.as_u128()),
+        group: 1,
+        oldest: None,
     };
     const SECOND: u64 = 777;
     // A millisecond late, so that it arrives after the first.
@@ -127,7 +129,9 @@ fn the_only_member_losing_power_just_after_a_sync_has_told_no_client_of_what_fol
     c.network.crash_on(member, Crash::PowerLoss, |m| {
         matches!(m, Message::Ping { .. })
     });
-    a.partitions.commit("first", a.head, first_root).unwrap();
+    a.partitions
+        .commit("first", a.head, first_root, a.written())
+        .unwrap();
     // Answered as the first sync ended, with the second's sync in flight: a ping sent
     // now reaches the member during it.
     probe.send(

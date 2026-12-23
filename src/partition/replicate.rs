@@ -41,6 +41,9 @@ pub(super) struct Primary {
     pub(super) worker: Option<NodeId>,
     pub(super) queue: VecDeque<Commit>,
     pub(super) current: Option<Current>,
+    /// The line the lookup service has asked for. An entry with it is added before the next
+    /// queued commit is evaluated.
+    pub(super) line: u64,
     /// Commits whose search of the log goes on in `tick`, each with the next entry it
     /// reads, at most `max_queue` of them. Each counts as waiting meanwhile.
     pub(super) searches: Vec<(Commit, u64)>,
@@ -188,9 +191,7 @@ impl Primary {
     /// The commits waiting: being evaluated or appended and not yet committed, queued,
     /// or searched for in the log.
     fn waiting(&mut self) -> impl Iterator<Item = &mut Commit> {
-        let current = self.current.as_mut().map(|c| match c {
-            Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => commit,
-        });
+        let current = self.current.as_mut().and_then(Current::commit_mut);
         current
             .into_iter()
             .chain(self.queue.iter_mut())
@@ -503,12 +504,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             .partitions
             .get_mut(&partition_id)
             .expect("created above");
-        let noop = LogEntry {
-            index: p.log.len() + 1,
-            epoch,
-            commit_id: 0,
-            root: p.log.last_root(),
-        };
+        let noop = p.log.next_entry(epoch, now);
         if p.log.append(&[noop]).is_err() {
             return false;
         }
@@ -548,6 +544,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             worker: Some(worker),
             queue: VecDeque::new(),
             current: None,
+            line: 0,
             searches: Vec::new(),
             search_budget: SEARCH_PIECE,
             clients: HashMap::new(),
@@ -816,18 +813,18 @@ impl<H: WorkerHost> PartitionServer<H> {
             }
         }
         primary.commit = candidate;
-        if let Some(Current::Appended { index, .. }) = &primary.current
-            && *index <= candidate
-        {
-            let Some(Current::Appended { commit, index }) = primary.current.take() else {
-                unreachable!("checked above");
-            };
-            let reply = Message::Committed {
-                index,
-                root: p.log.root_at(index),
-            };
-            primary.heard(commit.commit_id, false, now);
-            out.send(commit.client, commit.request_id, reply);
+        match primary.current.take() {
+            Some(Current::Appended { commit, index }) if index <= candidate => {
+                let reply = Message::Committed {
+                    index,
+                    root: p.log.root_at(index),
+                };
+                primary.heard(commit.commit_id, false, now);
+                out.send(commit.client, commit.request_id, reply);
+            }
+            // The lookup service is answered when it asks again.
+            Some(Current::Line { index }) if index <= candidate => {}
+            waiting => primary.current = waiting,
         }
         self.drive_queue(partition_id, now, out);
     }

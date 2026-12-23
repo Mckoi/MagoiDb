@@ -1,6 +1,6 @@
 //! The values that partition messages carry, with their encodings.
 
-use super::{Reader, WireError, Writer};
+use super::{Reader, Time, WireError, Writer};
 
 /// The longest name or type, in bytes.
 pub const MAX_NAME: usize = 255;
@@ -9,7 +9,11 @@ pub const MAX_NAME: usize = 255;
 pub const MAX_DETAIL: usize = 1024;
 
 /// Bytes in one encoded [`LogEntry`].
-pub const ENTRY_LEN: usize = 41;
+pub const ENTRY_LEN: usize = 65;
+
+/// The group of a block that belongs to no group. A client that was not told a group writes
+/// such blocks, and no partition may use them. Real groups are numbered from 1.
+pub const NO_GROUP: u32 = 0;
 
 /// The caps of every tree in a partition. They are fixed when the partition is
 /// created, so that every tree in its log, and every tree a client builds on one, has
@@ -53,6 +57,12 @@ pub struct PartitionMeta {
     /// The partition's type, which selects its merge function. `type` is a keyword.
     pub kind: String,
     pub caps: TreeCaps,
+    /// The partition's group. A group is a set of partitions that share block files, and
+    /// the partition's trees use blocks of its own group alone.
+    pub group: u32,
+    /// The group's line when the partition was created (see [`LogEntry::line`]). The first
+    /// entry of the partition's log starts from it.
+    pub line: u64,
 }
 
 impl PartitionMeta {
@@ -60,6 +70,8 @@ impl PartitionMeta {
         w.name(&self.name);
         w.name(&self.kind);
         self.caps.encode(w);
+        w.u32(self.group);
+        w.u64(self.line);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
@@ -67,6 +79,8 @@ impl PartitionMeta {
             name: r.name()?,
             kind: r.name()?,
             caps: TreeCaps::decode(r)?,
+            group: r.u32()?,
+            line: r.u64()?,
         })
     }
 }
@@ -111,10 +125,15 @@ impl HeldPartition {
 ///
 /// ```text
 /// entry:  [index: u64] [epoch: u64] [commit_id: u64] [has root: u8] [root: u128]
+///         [time: u64] [line: u64] [cut: u64]
 /// ```
 ///
 /// A no-op entry has `commit_id` 0 and repeats the root of the entry before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The line and the cut say what the clean-up of old blocks may delete. An entry normally
+/// repeats both from the entry before it. One that moves them raises them, so they never go
+/// down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LogEntry {
     /// Its position in the log, from 1.
     pub index: u64,
@@ -124,6 +143,14 @@ pub struct LogEntry {
     pub commit_id: u64,
     /// The tree's root, `None` for the empty tree.
     pub root: Option<u128>,
+    /// When the primary added it. It is never earlier than the time of the entry before.
+    pub time: Time,
+    /// The *line*, a block id. A block below it may be deleted once no kept version uses
+    /// it.
+    pub line: u64,
+    /// The *cut*, the index of an entry. Every version from it on is kept. 0 means that all
+    /// are.
+    pub cut: u64,
 }
 
 impl LogEntry {
@@ -137,6 +164,9 @@ impl LogEntry {
         w.u64(self.commit_id);
         w.bool(self.root.is_some());
         w.u128(self.root.unwrap_or(0));
+        w.u64(self.time.0);
+        w.u64(self.line);
+        w.u64(self.cut);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
@@ -153,6 +183,9 @@ impl LogEntry {
             epoch,
             commit_id,
             root: has_root.then_some(root),
+            time: Time(r.u64()?),
+            line: r.u64()?,
+            cut: r.u64()?,
         })
     }
 }
@@ -180,6 +213,10 @@ pub enum CommitRejection {
     /// does not evaluate it; the partition plan's implementation note 26 gives the case
     /// a change of primary leaves open.
     Superseded,
+    /// The commit's blocks were written for another group than the partition's. The
+    /// clean-up of that group could delete them while this partition uses them. Only a
+    /// fault in a client causes this.
+    WrongGroup,
 }
 
 impl CommitRejection {
@@ -200,6 +237,7 @@ impl CommitRejection {
             CommitRejection::Busy => w.u8(4),
             CommitRejection::Unavailable => w.u8(5),
             CommitRejection::Superseded => w.u8(6),
+            CommitRejection::WrongGroup => w.u8(7),
         }
     }
 
@@ -218,6 +256,7 @@ impl CommitRejection {
             4 => CommitRejection::Busy,
             5 => CommitRejection::Unavailable,
             6 => CommitRejection::Superseded,
+            7 => CommitRejection::WrongGroup,
             _ => return Err(WireError::Invalid("unknown commit rejection")),
         })
     }

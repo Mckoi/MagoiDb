@@ -329,6 +329,8 @@ fn commit(partition_id: u64, epoch: u64, n: u32, base: (u64, Option<u128>), root
         base_index: base.0,
         base_root: base.1,
         root: Some(root),
+        group: 1,
+        oldest: None,
     }
 }
 
@@ -383,6 +385,58 @@ fn an_entry_is_committed_with_one_replica_down_and_not_with_two() {
             root: Some(78)
         }]
     );
+}
+
+/// A system is started again with its clock set back, and later with its clock set forward.
+/// The times in the log never go down, and every member holds the same ones.
+#[test]
+fn a_clock_set_back_moves_no_entry_back() {
+    let mut net = Net::new("clock_back", 3, sim_partition_config());
+    let pid = net.create();
+    let commit_one = |net: &mut Net, n: u32| {
+        let (_, epoch, primary) = net.locate();
+        let primary = primary.unwrap();
+        let head = net.send(primary, Message::GetHead { partition_id: pid });
+        net.deliver_all();
+        let Some(Message::Head { index, root, .. }) = net.replies(head).pop() else {
+            panic!("no head");
+        };
+        let root = commit(pid, epoch, n, (index, root), 100 + u128::from(n));
+        let c = net.send(primary, root);
+        net.deliver_all();
+        assert!(matches!(net.replies(c)[..], [Message::Committed { .. }]));
+    };
+    net.run(5000);
+    commit_one(&mut net, 1);
+    let late = net.log(0, pid).last().unwrap().time;
+    assert_eq!(late, Time(net.now));
+
+    let mut n = 1;
+    for start in [100, late.0 + 60_000] {
+        for i in 0..3 {
+            net.stop(i);
+        }
+        net.now = start;
+        net.restart_lookup();
+        for i in 0..3 {
+            net.start(i);
+        }
+        net.run(1000);
+        for _ in 0..3 {
+            n += 1;
+            commit_one(&mut net, n);
+        }
+        net.run(100);
+        let log = net.log(0, pid);
+        assert!(log.is_sorted_by_key(|e| e.time), "{log:?}");
+        let last = log.last().unwrap().time;
+        if start < late.0 {
+            assert_eq!(last, late);
+        } else {
+            assert!(last.0 >= start);
+        }
+        assert_eq!((net.log(1, pid), net.log(2, pid)), (log.clone(), log));
+    }
 }
 
 #[test]
@@ -1136,6 +1190,8 @@ fn commit_of(
         base_index: base.0,
         base_root: base.1,
         root,
+        group: 1,
+        oldest: None,
     }
 }
 
@@ -1377,7 +1433,7 @@ fn an_old_entry_that_cannot_be_read_costs_that_version_alone() {
     assert!(net.server(0).log_start(pid).unwrap() > 4);
     let old = net.dir.sub("partition-0").join(format!("{pid:016x}.old"));
     let mut bytes = std::fs::read(&old).unwrap();
-    bytes[3 * 45 + 20] ^= 4;
+    bytes[3 * 69 + 20] ^= 4;
     std::fs::write(&old, &bytes).unwrap();
     let get = |net: &mut Net, index: u64| {
         answer(
@@ -1648,4 +1704,117 @@ fn a_start_makes_the_names_of_its_logs_durable() {
     net.start(0);
     assert!(log.exists() && !tmp.exists() && !torn.exists());
     assert!(pending(&dir).is_empty());
+}
+
+/// A commit is refused for good if its blocks were written for another group than the
+/// partition's, or for no group. The same proposal is committed when it names the
+/// partition's own group.
+#[test]
+fn a_commit_for_another_group_is_refused() {
+    let mut net = Net::new("commit_group", 3, sim_partition_config());
+    let pid = net.create();
+    for (n, named) in [(1, 0), (2, 2), (3, u32::MAX), (4, 1)] {
+        let mut message = commit_of(pid, 1, (7, n), (1, None), Some(77));
+        let Message::Commit { group, .. } = &mut message else {
+            unreachable!();
+        };
+        *group = named;
+        let reply = answer(&mut net, p(0), message, 200);
+        if named == 1 {
+            assert_eq!(committed(reply), (2, Some(77)));
+        } else {
+            assert_eq!(rejected(&reply), Some(CommitRejection::WrongGroup));
+            assert_eq!(net.log(0, pid).len(), 1);
+        }
+    }
+    assert!(!CommitRejection::WrongGroup.is_retryable());
+}
+
+/// The lookup service asks for a line. The entry that moves it waits for the commit being
+/// evaluated, goes ahead of the queued ones, and repeats the root. The service is answered
+/// once the entry is committed. Later entries repeat the line, a new primary's included.
+#[test]
+fn a_line_is_added_between_commits_and_kept() {
+    let mut net = Net::new("line_entry", 3, sim_partition_config());
+    let pid = net.create();
+    let ask = |net: &mut Net, to: NodeId, epoch: u64, line: u64| {
+        let message = Message::MoveLine {
+            partition_id: pid,
+            epoch,
+            line,
+        };
+        let out = Outgoing {
+            to,
+            request_id: 5,
+            message,
+        };
+        net.push(NodeId::LOOKUP, vec![out]);
+    };
+    let is_answer = |m: &Message| matches!(m, Message::LineMoved { .. });
+    let answers = |net: &mut Net| -> Vec<Message> {
+        let (found, rest) = (net.queue.drain(..)).partition(|s| is_answer(&s.out.message));
+        net.queue = rest;
+        let found: Vec<Sent> = found;
+        found.into_iter().map(|s| s.out.message).collect()
+    };
+    let lines = |net: &Net, i: usize| -> Vec<(u64, Option<u128>)> {
+        net.log(i, pid).iter().map(|e| (e.line, e.root)).collect()
+    };
+
+    // One commit is being evaluated and one is queued.
+    let c1 = net.send(p(0), commit(pid, 1, 1, (1, None), 77));
+    let c2 = net.send(p(0), commit(pid, 1, 2, (2, Some(77)), 78));
+    net.deliver(|_, to, _| to == p(0));
+    ask(&mut net, p(0), 1, 40);
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    assert_eq!(lines(&net, 0), [(0, None)]);
+    // The verdict comes, and no replica answers: the line's entry waits for the commit.
+    let held = |_: NodeId, to: NodeId, m: &Message| to != p(1) && to != p(2) && !is_answer(m);
+    net.deliver(held);
+    assert_eq!(lines(&net, 0), [(0, None), (0, Some(77))]);
+    net.deliver(|_, _, m| !is_answer(m));
+    assert_eq!(net.replies(c1).len(), 1);
+    assert_eq!(answers(&mut net), []);
+    let log = [(0, None), (0, Some(77)), (40, Some(77))];
+    assert_eq!(lines(&net, 0)[..3], log);
+    net.run(500);
+    assert_eq!(net.replies(c2).len(), 1);
+
+    // The same line again, and a lower one: answered, and no entry is added.
+    let length = net.log(0, pid).len();
+    for line in [40, 12] {
+        ask(&mut net, p(0), 1, line);
+        net.deliver(|_, _, m| !is_answer(m));
+        let line = 40;
+        assert_eq!(
+            answers(&mut net),
+            [Message::LineMoved {
+                partition_id: pid,
+                line
+            }]
+        );
+    }
+    // Another epoch's request is not for this primary.
+    ask(&mut net, p(0), 2, 90);
+    net.deliver(|_, _, m| !is_answer(m));
+    assert_eq!((answers(&mut net), net.log(0, pid).len()), (vec![], length));
+
+    // A higher line whose entry reaches no replica is not answered.
+    for _ in 0..2 {
+        ask(&mut net, p(0), 1, 50);
+        net.deliver(held);
+    }
+    assert_eq!(net.log(0, pid).len(), length + 1);
+    assert_eq!(answers(&mut net), []);
+
+    // The primary stops, and the next one's entries have the committed line.
+    net.lose(|_, to, _| to == p(1) || to == p(2));
+    net.stop(0);
+    net.run(5000);
+    let (_, epoch, primary) = net.locate();
+    assert!(epoch > 1 && primary != Some(p(0)));
+    let log = net.log(1, pid);
+    assert_eq!(log.last().unwrap().line, 40);
+    assert!(log.is_sorted_by_key(|e| e.line));
+    assert_eq!(net.log(2, pid), log);
 }

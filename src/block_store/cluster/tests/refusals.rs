@@ -116,12 +116,20 @@ fn a_write_passes_over_a_pool_of_full_blocks() {
         let next = Message::NextBlock {
             full: None,
             failed: None,
+            group: NO_GROUP,
         };
         let Message::BlockAssigned { block_id, servers } = ask(&probe, NodeId::LOOKUP, next) else {
             panic!("no block assigned");
         };
         for &server in &servers {
-            let created = ask(&probe, server, Message::NewBlock { block_id });
+            let created = ask(
+                &probe,
+                server,
+                Message::NewBlock {
+                    block_id,
+                    group: NO_GROUP,
+                },
+            );
             assert_eq!(created, Message::Ok);
         }
         for seq in 0.. {
@@ -135,6 +143,7 @@ fn a_write_passes_over_a_pool_of_full_blocks() {
                 alloc_id: id.as_u128(),
                 checksum: allocation_checksum(id, &bytes),
                 bytes,
+                group: NO_GROUP,
             };
             match ask(&probe, servers[0], message) {
                 Message::Written { .. } => {}

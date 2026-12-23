@@ -50,6 +50,8 @@
 //!   --no-sync           turns syncing off in every service
 //!   --sync-thread       runs each service's syncs on a sync thread of its own
 //!                       (off by default, as in the library)
+//!   --sweep S           runs a sweeper that looks for new versions every S seconds, and
+//!                       says how far behind it was (commits; off by default)
 //!   --open-pool N       open blocks the lookup service hands out in turn (default 2)
 //!   --servers N         N block servers with N copies of each block, and N partition
 //!                       servers with N members for each partition (default 3; at 1,
@@ -122,6 +124,8 @@ Options:
   --read-workers N      Read worker threads per block server (default: 4)
   --no-sync             Disable fsync in all services
   --sync-thread         Run service syncs on a dedicated thread
+  --sweep S             Run a sweeper, looking for new versions every S seconds
+                        (commits; default: no sweeper)
   --servers N           Server count and replication factor (default: 3)
   --open-pool N         Open blocks rotated by lookup service (default: 2)
   -h, --help            Show this help"

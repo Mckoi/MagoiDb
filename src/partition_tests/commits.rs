@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::support::{
     Session, caps, cluster, cluster_setup, create, locate, raw_commit, replies_within, tell,
 };
-use crate::block_store::{BlockKey, BlockStore};
+use crate::block_store::{BlockKey, BlockStore, Written};
 use crate::btree::{BTree, BTreeError};
 use crate::partition::{
     CommitError, CommitRejection, Decision, Head, HeadOnly, MergeFunction, PartitionClient,
@@ -17,6 +17,12 @@ use crate::partition::{
 use crate::test_support::{ask, sim_partition_client_config};
 use crate::transport::sim::SimConfig;
 use crate::wire::{Message, NodeId};
+
+/// The report of a client that works for the partition's group and wrote no block.
+const WRITTEN: Written = Written {
+    group: 1,
+    oldest: None,
+};
 
 #[test]
 fn the_default_caps_are_the_default_tree_shape() {
@@ -194,7 +200,7 @@ fn resuming_a_commit_after_a_later_one_is_answered_superseded() {
     let mut client = PartitionClient::new(c.endpoint(), NodeId::LOOKUP, config.clone());
     let base = client.head("db").unwrap();
     c.stop_partition_server(0);
-    let first = client.commit("db", base, Some(BlockKey::from_u128(0x11)));
+    let first = client.commit("db", base, Some(BlockKey::from_u128(0x11)), WRITTEN);
     let Err(CommitError::InDoubt(pending)) = first else {
         panic!("unexpected answer {first:?}");
     };
@@ -202,7 +208,7 @@ fn resuming_a_commit_after_a_later_one_is_answered_superseded() {
     c.network.run_for(Duration::from_secs(3));
     let base = client.head("db").unwrap();
     let head = client
-        .commit("db", base, Some(BlockKey::from_u128(0x22)))
+        .commit("db", base, Some(BlockKey::from_u128(0x22)), WRITTEN)
         .unwrap();
     let started = c.network.now();
     assert_eq!(

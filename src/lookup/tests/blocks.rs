@@ -30,7 +30,8 @@ fn no_block_without_enough_live_servers() {
             &mut s,
             Message::NextBlock {
                 full: None,
-                failed: None
+                failed: None,
+                group: NO_GROUP
             },
             0
         ),
@@ -42,7 +43,8 @@ fn no_block_without_enough_live_servers() {
             &mut s,
             Message::NextBlock {
                 full: None,
-                failed: None
+                failed: None,
+                group: NO_GROUP
             },
             0
         ),
@@ -64,7 +66,7 @@ fn the_pool_is_handed_out_in_turn() {
         .map(|_| next_block(&mut s, None, None, 0).0)
         .collect();
     assert_eq!(handed, vec![1, 2, 1, 2, 1, 2]);
-    assert_eq!(s.pool(), &[1, 2]);
+    assert_eq!(s.pool(NO_GROUP), &[1, 2]);
     assert_eq!(state(&mut s, 1), BlockState::Open);
 }
 
@@ -75,16 +77,16 @@ fn a_full_block_leaves_the_pool_to_be_sealed() {
     register_servers(&mut s, [1, 2, 3], 0);
     assert_eq!(next_block(&mut s, None, None, 0).0, 1);
     let (block, _) = next_block(&mut s, Some(1), None, 0);
-    assert_eq!(s.pool(), &[2, 3]);
+    assert_eq!(s.pool(NO_GROUP), &[2, 3]);
     assert!(block == 2 || block == 3);
     assert_eq!(state(&mut s, 1), BlockState::Sealing);
 
     // A repeated report changes nothing.
     next_block(&mut s, Some(1), None, 0);
-    assert_eq!(s.pool(), &[2, 3]);
+    assert_eq!(s.pool(NO_GROUP), &[2, 3]);
     // Nor does a report of a block outside the pool.
     next_block(&mut s, Some(99), None, 0);
-    assert_eq!(s.pool(), &[2, 3]);
+    assert_eq!(s.pool(NO_GROUP), &[2, 3]);
 }
 
 #[test]
@@ -97,7 +99,7 @@ fn a_failed_block_is_passed_over_when_there_is_another() {
         assert_eq!(next_block(&mut s, None, Some(2), 0).0, 1);
     }
     // A failed block stays open: only `full` seals.
-    assert_eq!(s.pool(), &[1, 2]);
+    assert_eq!(s.pool(NO_GROUP), &[1, 2]);
 
     let dir = TempDir::new("pool_failed_alone");
     let mut s = LookupService::open(

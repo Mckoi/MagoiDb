@@ -97,7 +97,6 @@ impl<S: BlockStore> Access<S> {
             .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn store(&self) -> &S {
         &self.store
     }

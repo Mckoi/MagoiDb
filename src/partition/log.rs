@@ -4,7 +4,7 @@
 //! ```text
 //! <id>.log record:  [payload length: u32] [checksum: u32] [payload]
 //!          payload: [kind: u8] [fields]
-//! <id>.old entry:   [entry: 41 bytes] [checksum: u32]
+//! <id>.old entry:   [entry: 65 bytes] [checksum: u32]
 //! ```
 //!
 //! The log's framing is the lookup service's journal's. The checksum is CRC-32C over
@@ -17,7 +17,7 @@
 //! in one epoch cannot each count a majority.
 //!
 //! `<id>.old` holds entries 1 to the last moved out, which the first record names as
-//! the log's *start*: entry `n` at `(n - 1) * 45`, with its own checksum. It is only
+//! the log's *start*: entry `n` at `(n - 1) * 69`, with its own checksum. It is only
 //! added to. Entries past the start are left from a move that did not finish, and the
 //! next move writes over them. The member holds the entries past the start in memory.
 
@@ -28,15 +28,46 @@ use std::sync::Arc;
 
 use crate::service::{FileSync, names};
 use crate::wire::partition::ENTRY_LEN;
-use crate::wire::{LogEntry, PartitionMeta, Reader, WireError, Writer, crc32c};
+use crate::wire::{LogEntry, PartitionMeta, Reader, Time, WireError, Writer, crc32c};
 
-/// The last entry moved out of a log to its old file, which stands for that entry
-/// wherever the next one is checked against it. Index 0, the default, for none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What a log keeps in memory of the last entry it moved to its old file. The next entry is
+/// checked against it, and made from it, as if it were the entry itself. While no entry has
+/// moved out its index is 0, and its line is the one the partition was created with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Start {
     pub(crate) index: u64,
     pub(crate) epoch: u64,
     pub(crate) root: Option<u128>,
+    pub(crate) time: Time,
+    pub(crate) line: u64,
+    pub(crate) cut: u64,
+}
+
+impl Start {
+    /// The start of a log that has moved nothing out.
+    fn first(meta: &PartitionMeta) -> Self {
+        Self {
+            index: 0,
+            epoch: 0,
+            root: None,
+            time: Time(0),
+            line: meta.line,
+            cut: 0,
+        }
+    }
+}
+
+impl From<&LogEntry> for Start {
+    fn from(entry: &LogEntry) -> Self {
+        Self {
+            index: entry.index,
+            epoch: entry.epoch,
+            root: entry.root,
+            time: entry.time,
+            line: entry.line,
+            cut: entry.cut,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +115,9 @@ impl Record {
                 w.u64(start.epoch);
                 w.bool(start.root.is_some());
                 w.u128(start.root.unwrap_or(0));
+                w.u64(start.time.0);
+                w.u64(start.line);
+                w.u64(start.cut);
             }
             Record::Promise(epoch) => {
                 w.u8(PROMISE);
@@ -131,6 +165,9 @@ impl Record {
                         index,
                         epoch,
                         root: has_root.then_some(root),
+                        time: Time(r.u64()?),
+                        line: r.u64()?,
+                        cut: r.u64()?,
                     },
                 }
             }
@@ -298,10 +335,10 @@ impl Log {
             lengths: FileSync::open(path, bytes.len() as u64, sync)?,
             file,
             sync,
+            start: Start::first(&meta),
             meta,
             promise: 0,
             voted: 0,
-            start: Start::default(),
             entries: Vec::new(),
             old: None,
         };
@@ -496,14 +533,58 @@ impl Log {
         }
     }
 
-    /// The epoch of the last entry, 0 for an empty log.
-    pub(crate) fn last_epoch(&self) -> u64 {
-        self.entries.last().map_or(self.start.epoch, |e| e.epoch)
+    /// The line in force at the entry `index`, if that entry is the start or is held in
+    /// memory.
+    pub(crate) fn line_at(&self, index: u64) -> Option<u64> {
+        if index == self.start.index {
+            Some(self.start.line)
+        } else {
+            self.entry(index).map(|e| e.line)
+        }
     }
 
-    /// The last entry's root, `None` for the empty tree or an empty log.
-    pub(crate) fn last_root(&self) -> Option<u128> {
-        self.entries.last().map_or(self.start.root, |e| e.root)
+    /// The last entry, or the start if none is held in memory.
+    pub(crate) fn last(&self) -> Start {
+        self.entries.last().map_or(self.start, Start::from)
+    }
+
+    /// The epoch of the last entry, 0 for an empty log.
+    pub(crate) fn last_epoch(&self) -> u64 {
+        self.last().epoch
+    }
+
+    /// The no-op entry that a primary of `epoch` would add at `now`. It repeats the root,
+    /// the line and the cut of the last entry. Its time is `now`, or the last entry's time
+    /// if the clock has been set back since. A primary makes every entry from this one, and
+    /// changes only what is new in it.
+    pub(crate) fn next_entry(&self, epoch: u64, now: Time) -> LogEntry {
+        let last = self.last();
+        LogEntry {
+            index: last.index + 1,
+            epoch,
+            commit_id: 0,
+            root: last.root,
+            time: now.max(last.time),
+            line: last.line,
+            cut: last.cut,
+        }
+    }
+
+    /// The index of the last entry among `1..=upto` that was added at `time` or before, or
+    /// 0 if there is none. It is a binary search, since the times never go down. Entries
+    /// that have moved out are read from the old file.
+    pub(crate) fn index_at(&self, time: Time, upto: u64) -> io::Result<u64> {
+        let (mut low, mut high) = (0, upto.min(self.len()));
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            let entry = self.read_entry(middle)?.expect("within the log");
+            if entry.time <= time {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        Ok(low)
     }
 
     /// The entries held in memory: those after the start.
@@ -636,11 +717,7 @@ impl Log {
             return Ok(());
         }
         // 2. The new log, under the temporary name.
-        let start = Start {
-            index: upto,
-            epoch: last.epoch,
-            root: last.root,
-        };
+        let start = Start::from(&last);
         let mut bytes = Vec::new();
         Record::Moved {
             meta: self.meta.clone(),
@@ -837,7 +914,10 @@ impl LogFile {
 /// a whole first record.
 fn replay(bytes: &[u8]) -> io::Result<LogFile> {
     let (meta, mut promise, mut voted, start, mut pos) = match parse(bytes, 0) {
-        Some((Record::Meta(meta), pos)) => (meta, 0, 0, Start::default(), pos),
+        Some((Record::Meta(meta), pos)) => {
+            let start = Start::first(&meta);
+            (meta, 0, 0, start, pos)
+        }
         Some((
             Record::Moved {
                 meta,
@@ -909,7 +989,7 @@ pub(crate) fn check_old_file(path: &Path, log: &LogFile) -> io::Result<()> {
         let entries = read_old(&file, from, to)?;
         if to == log.start.index {
             let last = entries.last().expect("a piece of one entry or more");
-            if (last.epoch, last.root) != (log.start.epoch, log.start.root) {
+            if Start::from(last) != log.start {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("old entry {to} is not the log's start"),

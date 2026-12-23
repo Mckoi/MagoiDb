@@ -47,7 +47,8 @@ fn silent_servers_get_no_new_blocks() {
             &mut s,
             Message::NextBlock {
                 full: Some(block),
-                failed: None
+                failed: None,
+                group: NO_GROUP
             },
             5000
         ),
@@ -107,7 +108,7 @@ fn a_registration_names_the_blocks_that_already_exist() {
     );
     register_servers(&mut s, [2, 3], 0);
     next_block(&mut s, None, None, 0);
-    let newest = *s.pool().iter().max().unwrap();
+    let newest = *s.pool(NO_GROUP).iter().max().unwrap();
     let after = Some(Message::ServerRegistered {
         existing_below: newest + 1,
     });

@@ -71,6 +71,7 @@ impl<C: Connector> Tx<C> {
             .store
             .take()
             .expect("an idle set has its block client");
+        store.begin_work(partition.info.group);
         let tree = BTree::open(store, base.root, partition.tree.clone())
             .expect("the partition's tree config was checked when it was found");
         Ok(Self {
@@ -248,6 +249,7 @@ impl<C: Connector> Tx<C> {
             if !uploaded.is_empty() || tx.tree().record_len(key)? > 0 {
                 tx.note(key);
             }
+            tx.tree().store().take_over(uploaded.oldest());
             tx.tree_mut()
                 .clone_record_as(uploaded.at(), upload::BYTES, key)
         })
@@ -296,10 +298,11 @@ impl<C: Connector> Tx<C> {
             return Ok(self.base);
         }
         let root = tree.flush()?.root();
+        let written = tree.store().written();
         let lease = self.lease.as_mut().expect(HELD);
         Ok(lease
             .partitions
-            .commit(self.partition.name(), self.base, root)?)
+            .commit(self.partition.name(), self.base, root, written)?)
     }
 
     /// Runs `edit` on the transaction, keeping its error, if it fails, for `commit`

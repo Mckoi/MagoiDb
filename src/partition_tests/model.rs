@@ -87,6 +87,7 @@ struct History {
 struct Client {
     partitions: PartitionClient<SimEndpoint>,
     tree: BTree<ClusterBlockStore<SimEndpoint>>,
+    group: u32,
     rng: Rng,
     /// Commits that ended in doubt, to resume.
     pending: Vec<crate::partition::PendingCommit>,
@@ -105,9 +106,9 @@ impl Client {
         let clock = partition.clone();
         let started = clock.now();
         let mut partitions = PartitionClient::new(partition, NodeId::LOOKUP, config);
-        let caps = loop {
+        let info = loop {
             match partitions.open("db") {
-                Ok(info) => break info.caps,
+                Ok(info) => break info,
                 Err(PartitionError::Unavailable) if clock.is_closed() => return None,
                 Err(PartitionError::Unavailable) => {
                     check_patience(clock.now(), started, || {
@@ -118,10 +119,11 @@ impl Client {
             }
         };
         let store = ClusterBlockStore::new(blocks, NodeId::LOOKUP, sim_client_config());
-        let tree = BTree::open(store, None, tree_config(caps)).unwrap();
+        let tree = BTree::open(store, None, tree_config(info.caps)).unwrap();
         Some(Self {
             partitions,
             tree,
+            group: info.group,
             rng: Rng::new(seed),
             pending: Vec::new(),
         })
@@ -145,6 +147,7 @@ impl Client {
             return;
         };
         self.tree.reopen(head.root);
+        self.tree.store().begin_work(self.group);
         let mut picked: BTreeMap<u128, Option<Vec<u8>>> = BTreeMap::new();
         for _ in 0..1 + self.rng.below(2) {
             let key = self.rng.below(KEYS as u64) as u128;
@@ -207,7 +210,9 @@ impl Client {
             h.changes.insert(id, changes);
             h.bases.insert(id, head.index);
         }
-        let result = self.partitions.commit("db", head, root);
+        let result = self
+            .partitions
+            .commit("db", head, root, self.tree.store().written());
         self.settle(id, root, result, history);
     }
 

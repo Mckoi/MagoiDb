@@ -6,7 +6,9 @@ use crate::lookup::LookupService;
 use crate::service::{Envelope, Outbox, Outgoing, Service};
 use crate::test_support::{TempDir, sim_lookup_config, tiny_server_config};
 use crate::wire::runs::{Piece, Run, pieces};
-use crate::wire::{AllocId, BlockState, Message, NodeId, Time, allocation_checksum, encode_frame};
+use crate::wire::{
+    AllocId, BlockState, Message, NO_GROUP, NodeId, Time, allocation_checksum, encode_frame,
+};
 
 const CLIENT: u64 = 100;
 
@@ -91,6 +93,7 @@ fn new_block(l: &mut LookupService) -> (u64, Vec<NodeId>) {
     let next = Message::NextBlock {
         full: None,
         failed: None,
+        group: NO_GROUP,
     };
     for m in deliver(l, CLIENT, 1, next, 0) {
         if let Message::BlockAssigned { block_id, servers } = m.message {
@@ -252,7 +255,17 @@ fn a_drop_overtaken_by_a_later_fetch_is_ignored() {
     assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
     // The real server 1 holds one allocation.
     assert_eq!(
-        deliver(&mut b, CLIENT, 1, Message::NewBlock { block_id: block }, 0)[0].message,
+        deliver(
+            &mut b,
+            CLIENT,
+            1,
+            Message::NewBlock {
+                block_id: block,
+                group: NO_GROUP
+            },
+            0
+        )[0]
+        .message,
         Message::Ok
     );
     let id = AllocId {
@@ -264,6 +277,7 @@ fn a_drop_overtaken_by_a_later_fetch_is_ignored() {
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, b"payload"),
         bytes: b"payload".to_vec(),
+        group: NO_GROUP,
     };
     assert!(matches!(
         deliver(&mut b, CLIENT, 1, write, 0)[0].message,
@@ -846,7 +860,16 @@ fn a_sole_holder_whose_file_is_cut_short_is_sealed_again_once() {
     register(&mut l, 1..=3, 0);
     let (block, set) = new_block(&mut l);
     assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
-    deliver(&mut b, CLIENT, 1, Message::NewBlock { block_id: block }, 0);
+    deliver(
+        &mut b,
+        CLIENT,
+        1,
+        Message::NewBlock {
+            block_id: block,
+            group: NO_GROUP,
+        },
+        0,
+    );
     let id = AllocId {
         block_id: block,
         client_id: 1,
@@ -856,6 +879,7 @@ fn a_sole_holder_whose_file_is_cut_short_is_sealed_again_once() {
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, b"payload"),
         bytes: b"payload".to_vec(),
+        group: NO_GROUP,
     };
     deliver(&mut b, CLIENT, 1, write, 0);
     // A second allocation, only on server 1: it holds the most, so it builds.
@@ -864,6 +888,7 @@ fn a_sole_holder_whose_file_is_cut_short_is_sealed_again_once() {
         alloc_id: orphan.as_u128(),
         checksum: allocation_checksum(orphan, b"orphan"),
         bytes: b"orphan".to_vec(),
+        group: NO_GROUP,
     };
     deliver(&mut b, CLIENT, 1, write, 0);
     let list = pieces(&[Run {

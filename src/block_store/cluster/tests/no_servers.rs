@@ -15,7 +15,11 @@ fn empty_the_pool(c: &mut SimCluster) {
     let probe = c.endpoint();
     let mut full = None;
     loop {
-        let message = Message::NextBlock { full, failed: None };
+        let message = Message::NextBlock {
+            full,
+            failed: None,
+            group: NO_GROUP,
+        };
         match ask(&probe, NodeId::LOOKUP, message) {
             Message::BlockAssigned { block_id, .. } => full = Some(block_id),
             Message::NoServers => return,

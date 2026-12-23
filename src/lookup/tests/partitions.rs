@@ -141,6 +141,7 @@ fn partitions_are_created_on_live_partition_servers_in_rotation() {
     let next = Message::NextBlock {
         full: None,
         failed: None,
+        group: NO_GROUP,
     };
     assert_eq!(call(&mut s, next, 0), Some(Message::NoServers));
 
@@ -178,6 +179,7 @@ fn partitions_are_created_on_live_partition_servers_in_rotation() {
             epoch: 1,
             primary: None,
             members: vec![P2, P3, P4],
+            group: 1
         })
     );
     let missing = Message::LocatePartition {

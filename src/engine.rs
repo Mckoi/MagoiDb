@@ -57,6 +57,7 @@ pub use crate::btree::{BTreeError, RecordKey, StopFlag, StopReason};
 pub use crate::partition::{
     CommitRejection, Head, PartitionClientConfig, PartitionError, PendingCommit, Registry, TreeCaps,
 };
+pub use crate::reclaim::{GroupSpace, PartitionSpace, ReclaimConfig, Space};
 pub use error::Error;
 pub use local::{LocalConfig, LocalConnector};
 pub use record::{Appender, Record, RecordMut};
@@ -347,6 +348,12 @@ impl<C: Connector> Clone for Partition<C> {
 }
 
 impl<C: Connector> Partition<C> {
+    /// What the lookup service holds about the partition.
+    #[cfg(test)]
+    pub(crate) fn info(&self) -> &PartitionInfo {
+        &self.info
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

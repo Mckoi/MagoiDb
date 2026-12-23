@@ -7,6 +7,7 @@ use super::support::{
 use crate::block_server::*;
 use crate::service::Outgoing;
 use crate::test_support::{TempDir, tiny_server_config as tiny};
+use crate::wire::NO_GROUP;
 
 /// Reads of sealed blocks on the server's thread, for tests that play only the disk
 /// worker.
@@ -401,7 +402,16 @@ fn a_copy_that_lands_first_gives_up_a_waiting_build() {
     let host = PlayedHost::default();
     let server = dir.path().join("server");
     let mut s = BlockServer::open(&server, tiny(), LOOKUP, host.clone()).unwrap();
-    exchange(&mut s, CLIENT, 1, Message::NewBlock { block_id: 1 }, 0);
+    exchange(
+        &mut s,
+        CLIENT,
+        1,
+        Message::NewBlock {
+            block_id: 1,
+            group: NO_GROUP,
+        },
+        0,
+    );
     for seq in 0..3 {
         let id = id(1, 0, seq);
         exchange(

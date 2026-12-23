@@ -28,9 +28,15 @@ fn records_merges_changes_to_different_records() {
 
     let a_root = propose(&mut a, &[(USERS, b"ann, bob, cy")]);
     let b_root = propose(&mut b, &[(NOTES, b"buy milk; call ann; feed cat")]);
-    let a_head = a.partitions.commit("db", base, a_root).unwrap();
+    let a_head = a
+        .partitions
+        .commit("db", base, a_root, a.written())
+        .unwrap();
     assert_eq!(a_head.root, a_root, "built on the head: accepted as it is");
-    let b_head = b.partitions.commit("db", base, b_root).unwrap();
+    let b_head = b
+        .partitions
+        .commit("db", base, b_root, b.written())
+        .unwrap();
     assert_eq!(b_head.index, a_head.index + 1);
     assert_ne!(b_head.root, b_root, "built on an older entry: merged");
 
@@ -122,9 +128,15 @@ fn records_merges_appends_to_one_record_in_commit_order() {
 
     let a_root = propose_append(&mut a, LOG, b" one from a");
     let b_root = propose_append(&mut b, LOG, b" one from b");
-    let a_head = a.partitions.commit("db", base, a_root).unwrap();
+    let a_head = a
+        .partitions
+        .commit("db", base, a_root, a.written())
+        .unwrap();
     assert_eq!(a_head.root, a_root, "built on the head: accepted as it is");
-    let b_head = b.partitions.commit("db", base, b_root).unwrap();
+    let b_head = b
+        .partitions
+        .commit("db", base, b_root, b.written())
+        .unwrap();
     assert_ne!(b_head.root, b_root, "built on an older entry: merged");
     b.refresh();
     assert_eq!(b.read(LOG), b"log: one from a one from b");
@@ -138,7 +150,7 @@ fn records_merges_appends_to_one_record_in_commit_order() {
     let base = a.head;
     let a_root = propose_append(&mut a, LOG, b"!");
     b.commit(&[(LOG, b"replaced")]).unwrap();
-    let rejected = a.partitions.commit("db", base, a_root);
+    let rejected = a.partitions.commit("db", base, a_root, a.written());
     let Err(CommitError::Rejected { reason, .. }) = rejected else {
         panic!("not rejected: {rejected:?}");
     };
@@ -162,7 +174,7 @@ fn records_rejects_a_write_set_that_does_not_decode() {
         .write(named::WRITE_SET, 0, &2u128.to_le_bytes())
         .unwrap();
     let root = b.tree.flush().unwrap().root();
-    let rejected = b.partitions.commit("db", b.head, root);
+    let rejected = b.partitions.commit("db", b.head, root, b.written());
     let Err(CommitError::Rejected { reason, .. }) = rejected else {
         panic!("not rejected: {rejected:?}");
     };

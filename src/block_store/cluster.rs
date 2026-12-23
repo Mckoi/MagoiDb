@@ -22,8 +22,8 @@ use super::{BlockKey, BlockStore, BlockStoreError, LinkedBlock, check_links, fai
 use crate::transport::Endpoint;
 use crate::wire::chunk::{self, Codec};
 use crate::wire::{
-    AllocId, MAX_PAYLOAD, Message, NodeId, RejectReason, Time, allocation_checksum, crc32c,
-    decode_frame, encode_frame,
+    AllocId, MAX_PAYLOAD, Message, NO_GROUP, NodeId, RejectReason, Time, allocation_checksum,
+    crc32c, decode_frame, encode_frame,
 };
 
 /// Settings of a client.
@@ -87,7 +87,21 @@ pub struct ClientStats {
     pub neighbours_used: u64,
 }
 
+/// What a client has written since its work began. A commit sends it to the primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    /// The group it wrote for.
+    pub group: u32,
+    /// The oldest block it stored anything in, or `None` if it stored nothing.
+    pub oldest: Option<u64>,
+}
+
 /// A [`BlockStore`] backed by block servers, reached through an [`Endpoint`].
+///
+/// A group is a set of partitions that share block files. The client writes for one group
+/// at a time, into blocks of that group alone. [`begin_work`](Self::begin_work) sets the
+/// group. Until it is called, the client writes to blocks of no group. Those are never
+/// cleaned up, and no commit may use them.
 ///
 /// It is used from one thread, like the B-tree: [`read`](BlockStore::read) takes
 /// `&self` but sends messages and fills the cache, so the client's state sits in a
@@ -108,8 +122,9 @@ impl<E: Endpoint> ClusterBlockStore<E> {
                 config,
                 client_id: None,
                 next_request: 0,
-                current: None,
-                full: None,
+                group: NO_GROUP,
+                oldest: None,
+                writing: HashMap::new(),
                 next_seq: HashMap::new(),
                 sets: HashMap::new(),
                 read_turn: 0,
@@ -126,6 +141,31 @@ impl<E: Endpoint> ClusterBlockStore<E> {
     pub fn client_id(&self) -> Option<u32> {
         self.client.borrow().client_id
     }
+
+    /// Begins a transaction, an upload or a merge for a partition of `group`. Writes go to
+    /// that group's blocks from now on, and [`written`](Self::written) starts afresh.
+    pub fn begin_work(&self, group: u32) {
+        let mut client = self.client.borrow_mut();
+        client.group = group;
+        client.oldest = None;
+    }
+
+    /// What the client has written since the last [`begin_work`](Self::begin_work).
+    pub fn written(&self) -> Written {
+        let client = self.client.borrow();
+        Written {
+            group: client.group,
+            oldest: client.oldest,
+        }
+    }
+
+    /// Counts blocks that earlier work wrote as written by this work. `oldest` is the
+    /// oldest of them. A transaction does this when it adopts an upload.
+    pub fn take_over(&self, oldest: Option<u64>) {
+        if let Some(block_id) = oldest {
+            self.client.borrow_mut().note_written(block_id);
+        }
+    }
 }
 
 impl<E: Endpoint> fmt::Debug for ClusterBlockStore<E> {
@@ -134,7 +174,8 @@ impl<E: Endpoint> fmt::Debug for ClusterBlockStore<E> {
         f.debug_struct("ClusterBlockStore")
             .field("node", &client.endpoint.id())
             .field("client_id", &client.client_id)
-            .field("current", &client.current)
+            .field("group", &client.group)
+            .field("current", &client.current())
             .field("stats", &client.stats)
             .finish_non_exhaustive()
     }
@@ -181,10 +222,13 @@ struct Client<E> {
     config: ClientConfig,
     client_id: Option<u32>,
     next_request: u64,
-    /// The block being written to.
-    current: Option<u64>,
-    /// A block found full, to report in the next `NextBlock`.
-    full: Option<u64>,
+    /// The group the client writes for now, or `NO_GROUP`.
+    group: u32,
+    /// The oldest block anything was stored in since `begin_work`.
+    oldest: Option<u64>,
+    /// The client's open block in each group it has written for. A pooled client serves
+    /// partitions of several groups in turn, and must not mix their data in one block.
+    writing: HashMap<u32, Writing>,
     /// The next sequence number in each block this client has written to. Kept after
     /// moving on, in case the block is handed out again.
     next_seq: HashMap<u64, u32>,
@@ -194,6 +238,15 @@ struct Client<E> {
     /// Where the next read starts in a server set.
     read_turn: usize,
     stats: ClientStats,
+}
+
+/// A client's blocks in one group.
+#[derive(Debug, Default)]
+struct Writing {
+    /// The block being written to.
+    current: Option<u64>,
+    /// A block found full, to report in the next `NextBlock` for this group.
+    full: Option<u64>,
 }
 
 /// How one allocation of a window went in one block.
@@ -279,6 +332,20 @@ impl Window for Linked<'_> {
 }
 
 impl<E: Endpoint> Client<E> {
+    /// The block being written to in the current group.
+    fn current(&self) -> Option<u64> {
+        self.writing.get(&self.group).and_then(|w| w.current)
+    }
+
+    fn writing(&mut self) -> &mut Writing {
+        self.writing.entry(self.group).or_default()
+    }
+
+    /// Notes that something was stored in `block_id`.
+    fn note_written(&mut self, block_id: u64) {
+        self.oldest = Some(self.oldest.map_or(block_id, |o| o.min(block_id)));
+    }
+
     fn attempts(&self) -> usize {
         self.config.max_attempts.max(1)
     }
@@ -446,7 +513,7 @@ impl<E: Endpoint> Client<E> {
             if pending.is_empty() {
                 break;
             }
-            let block_id = match self.current {
+            let block_id = match self.current() {
                 Some(block_id) => block_id,
                 None => match self.next_block(failed) {
                     Ok((block_id, servers)) => {
@@ -458,7 +525,7 @@ impl<E: Endpoint> Client<E> {
                             }
                             continue;
                         }
-                        self.current = Some(block_id);
+                        self.writing().current = Some(block_id);
                         block_id
                     }
                     Err(err) => {
@@ -508,6 +575,7 @@ impl<E: Endpoint> Client<E> {
                     let bytes = window.bytes(i, &key);
                     Message::WriteTo {
                         alloc_id: id.as_u128(),
+                        group: self.group,
                         checksum: allocation_checksum(id, &bytes),
                         bytes,
                     }
@@ -515,6 +583,11 @@ impl<E: Endpoint> Client<E> {
                 .collect();
             let (outcomes, full) = self.write_to(block_id, &messages);
             let in_budget = self.endpoint.now() < budget;
+            // Only a block that stored something counts. A pooled client may first try a
+            // block that was sealed long ago, and then move on.
+            if outcomes.contains(&Outcome::Stored) {
+                self.note_written(block_id);
+            }
             // Stored for good: stored, and so is every block of the window it links to.
             let mut good = vec![false; n];
             for (&i, &outcome) in pending.iter().zip(&outcomes) {
@@ -572,12 +645,13 @@ impl<E: Endpoint> Client<E> {
     /// Stops writing to `block_id`, and reports it full in the next `NextBlock` if
     /// `full`.
     fn retire(&mut self, block_id: u64, full: bool) {
-        if self.current == Some(block_id) {
-            self.current = None;
+        let writing = self.writing();
+        if writing.current == Some(block_id) {
+            writing.current = None;
         }
         if full {
+            writing.full = Some(block_id);
             self.stats.full_blocks += 1;
-            self.full = Some(block_id);
         }
     }
 
@@ -652,8 +726,12 @@ impl<E: Endpoint> Client<E> {
     /// the client asks again half a `request_timeout` later, within the same budget,
     /// since a server that was briefly lost may register again.
     fn next_block(&mut self, failed: Option<u64>) -> Result<(u64, Vec<NodeId>), BlockStoreError> {
-        let full = self.full;
-        let message = Message::NextBlock { full, failed };
+        let full = self.writing().full;
+        let message = Message::NextBlock {
+            group: self.group,
+            full,
+            failed,
+        };
         let timeout = self.config.request_timeout;
         let budget = self.budget();
         let mut sent = Vec::new();
@@ -669,10 +747,8 @@ impl<E: Endpoint> Client<E> {
             let Some((_, reply)) = self.wait_reply(|r| sent.contains(&r), deadline) else {
                 continue;
             };
-            if self.full == full {
-                // The lookup service has handled the report.
-                self.full = None;
-            }
+            // The lookup service has handled the report.
+            self.writing().full = None;
             match reply {
                 Message::BlockAssigned { block_id, servers } if !servers.is_empty() => {
                     self.sets.insert(block_id, servers.clone());
@@ -690,7 +766,8 @@ impl<E: Endpoint> Client<E> {
 
     /// Creates the block on every server in its set. False if any did not.
     fn create_block(&mut self, block_id: u64, servers: &[NodeId]) -> bool {
-        self.call_each(servers, &[Message::NewBlock { block_id }])
+        let group = self.group;
+        self.call_each(servers, &[Message::NewBlock { block_id, group }])
             .iter()
             .flatten()
             .all(|reply| *reply == Some(Message::Ok))

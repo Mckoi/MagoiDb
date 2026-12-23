@@ -1,27 +1,33 @@
-//! The operator's tool: what shape a system's directory records, and a reshape of a
-//! stopped system into a new directory (`docs/operators/operations.md`).
+//! The operator's tool: what shape a system's directory records, what its space is used
+//! for, and a reshape of a stopped system into a new directory
+//! (`docs/operators/operations.md`).
 //!
 //! ```text
 //! admin shape DIR
+//! admin space DIR
 //! admin reshape SOURCE TARGET --servers N
 //! admin reshape SOURCE TARGET --block-servers B --partition-servers P
 //! ```
 //!
 //! `shape` prints the shape the directory records and whether its journal fits it.
-//! `reshape` makes TARGET, a new system of the whole shape asked for, from the stopped
+//! `space` starts the system in DIR, looks at every version it has not seen, prints what the
+//! stored bytes are used for, and stops it again. `reshape` makes TARGET, a new system of the whole shape asked for, from the stopped
 //! system in SOURCE, which it reads and does not change, and prints what it copied and
 //! what it left behind. Each exits 1 on a failure, with the reason, and 2 on a command
 //! line it does not understand.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use magoidb::engine::{Shape, reshape, shape_of};
+use magoidb::engine::{Engine, Error, LocalConfig, Shape, Space, reshape, shape_of};
 
 const USAGE: &str = "\
 usage:
   admin shape DIR
       Print the cluster shape recorded in DIR and check journal compatibility.
+  admin space DIR
+      Start the system in DIR, print what its stored bytes are used for, and
+      stop it. The first run on a large system may take long.
   admin reshape SOURCE TARGET --servers N
   admin reshape SOURCE TARGET --block-servers B --partition-servers P
       Copy a stopped data directory SOURCE into a new directory TARGET with
@@ -34,6 +40,7 @@ Reshape options:
 
 enum Command {
     Shape(PathBuf),
+    Space(PathBuf),
     Reshape {
         source: PathBuf,
         target: PathBuf,
@@ -43,12 +50,16 @@ enum Command {
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     match args.next().as_deref() {
-        Some("shape") => {
-            let dir = args.next().ok_or("shape needs a directory")?;
+        Some(name @ ("shape" | "space")) => {
+            let dir = args.next().ok_or(format!("{name} needs a directory"))?;
             if let Some(extra) = args.next() {
                 return Err(format!("unexpected argument {extra}"));
             }
-            Ok(Command::Shape(PathBuf::from(dir)))
+            let dir = PathBuf::from(dir);
+            Ok(match name {
+                "shape" => Command::Shape(dir),
+                _ => Command::Space(dir),
+            })
         }
         Some("reshape") => {
             let source = args.next().ok_or("reshape needs a source")?;
@@ -89,6 +100,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     }
 }
 
+/// Starts the system in `dir` and asks what its space is used for. A directory that holds no
+/// system is refused, where [`Engine::local`] would make one.
+fn space(dir: &Path) -> Result<Space, Error> {
+    let shape = shape_of(dir)?.shape;
+    Engine::local(dir, LocalConfig::of_shape(shape))?.space_now()
+}
+
 fn main() -> ExitCode {
     let command = match parse(std::env::args().skip(1)) {
         Ok(command) => command,
@@ -99,6 +117,7 @@ fn main() -> ExitCode {
     };
     let result = match command {
         Command::Shape(dir) => shape_of(&dir).map(|report| report.to_string()),
+        Command::Space(dir) => space(&dir).map(|space| space.to_string()),
         Command::Reshape { source, target, to } => {
             reshape(&source, &target, to).map(|done| done.to_string())
         }

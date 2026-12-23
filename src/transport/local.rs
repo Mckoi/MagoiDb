@@ -6,7 +6,7 @@ use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Endpoint, Waker};
 use crate::service::{self, RunSettings, Service};
@@ -24,6 +24,8 @@ type Inbox = Sender<Item>;
 #[derive(Debug)]
 struct Shared {
     start: Instant,
+    /// The computer's clock at `start`, as [`read_clock`] gives it.
+    started_at: u64,
     inboxes: Mutex<HashMap<NodeId, Inbox>>,
 }
 
@@ -36,13 +38,17 @@ impl LocalNetwork {
     pub fn new() -> Self {
         Self(Arc::new(Shared {
             start: Instant::now(),
+            started_at: read_clock(SystemTime::now()),
             inboxes: Mutex::new(HashMap::new()),
         }))
     }
 
-    /// Milliseconds since the network was created.
+    /// The time in milliseconds since 1970. The computer's clock is read only once, when
+    /// the network is made. From then on an [`Instant`] measures the time, so setting the
+    /// computer's clock while the network runs disturbs no heartbeat or timeout.
     pub fn now(&self) -> Time {
-        Time(u64::try_from(self.0.start.elapsed().as_millis()).unwrap_or(u64::MAX))
+        let since = u64::try_from(self.0.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Time(self.0.started_at.saturating_add(since))
     }
 
     /// Connects a node at `id`. An endpoint already at `id` is closed.
@@ -94,6 +100,19 @@ impl LocalNetwork {
         // The table is valid even if a thread panicked while holding the lock.
         self.0.inboxes.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// The latest start time a network accepts from the computer's clock, in the year 2248.
+/// Services shift a time left by up to 20 bits to make a request id, and a later time would
+/// overflow it.
+const LATEST_CLOCK: u64 = 1 << 43;
+
+/// `clock` in milliseconds since 1970, between 0 and [`LATEST_CLOCK`]. The bound is applied
+/// to the start time and not in [`LocalNetwork::now`], where it would make the time stand
+/// still.
+fn read_clock(clock: SystemTime) -> u64 {
+    let since = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).map_or(LATEST_CLOCK, |ms| ms.min(LATEST_CLOCK))
 }
 
 impl Default for LocalNetwork {

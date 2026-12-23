@@ -14,7 +14,7 @@ use super::BTreeError;
 pub(crate) const ENTRY_BYTES: usize = 40;
 
 /// Bytes in a branch block's header: level, reserved byte and entry count.
-const HEADER_BYTES: usize = 4;
+pub(crate) const HEADER_BYTES: usize = 4;
 
 /// Set in an encoded child size to mark a hole. The other 63 bits are its length.
 const HOLE_FLAG: u64 = 1 << 63;

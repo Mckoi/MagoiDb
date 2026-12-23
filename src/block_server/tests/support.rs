@@ -3,6 +3,7 @@
 use crate::block_server::*;
 use crate::service::Outgoing;
 use crate::test_support::{NoHost, tiny_server_config as tiny};
+use crate::wire::NO_GROUP;
 
 pub(super) const CLIENT: NodeId = NodeId(100);
 
@@ -57,7 +58,13 @@ pub(super) fn call<H: crate::host::WorkerHost>(
 
 pub(super) fn new_block(server: &mut BlockServer<NoHost>, block_id: u64) {
     assert_eq!(
-        call(server, Message::NewBlock { block_id }),
+        call(
+            server,
+            Message::NewBlock {
+                block_id,
+                group: NO_GROUP
+            }
+        ),
         Some(Message::Ok)
     );
 }
@@ -67,6 +74,7 @@ pub(super) fn write(server: &mut BlockServer<NoHost>, id: AllocId, bytes: &[u8])
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, bytes),
         bytes: bytes.to_vec(),
+        group: NO_GROUP,
     };
     call(server, message).expect("a write is always answered")
 }
@@ -119,6 +127,7 @@ pub(super) fn write_message(id: AllocId, bytes: &[u8]) -> Message {
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, bytes),
         bytes: bytes.to_vec(),
+        group: NO_GROUP,
     }
 }
 
@@ -276,7 +285,16 @@ pub(super) fn sent_to(out: &[Outgoing], node: NodeId) -> Vec<Message> {
 /// the build of all three with no sources. Returns what the last `Build` piece made it
 /// send.
 pub(super) fn build_three(s: &mut Played, block_id: u64, stamp: u64, now: u64) -> Vec<Outgoing> {
-    exchange(s, CLIENT, 1, Message::NewBlock { block_id }, now);
+    exchange(
+        s,
+        CLIENT,
+        1,
+        Message::NewBlock {
+            block_id,
+            group: NO_GROUP,
+        },
+        now,
+    );
     for seq in 0..3 {
         let id = id(block_id, 0, seq);
         exchange(s, CLIENT, 1, write_message(id, &[seq as u8 + 1; 40]), now);

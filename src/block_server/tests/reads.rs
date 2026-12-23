@@ -11,6 +11,7 @@ use super::support::{
 use crate::block_server::*;
 use crate::service::Outgoing;
 use crate::test_support::{TempDir, tiny_server_config as tiny};
+use crate::wire::NO_GROUP;
 use crate::wire::disk::{ReadOutcome, ReadTask};
 
 /// A read worker opens a sealed file for each job, and the server renames, replaces
@@ -216,7 +217,16 @@ fn other_reads_are_answered_at_once_and_start_no_worker() {
         128,
     );
     let (mut s, host) = played(dir.path(), 2);
-    exchange(&mut s, CLIENT, 1, Message::NewBlock { block_id: 2 }, 0);
+    exchange(
+        &mut s,
+        CLIENT,
+        1,
+        Message::NewBlock {
+            block_id: 2,
+            group: NO_GROUP,
+        },
+        0,
+    );
     exchange(&mut s, CLIENT, 1, write_message(id(2, 0, 0), b"open"), 0);
     let out = exchange(&mut s, CLIENT, 2, read_message(2, 0, false), 0);
     assert!(matches!(

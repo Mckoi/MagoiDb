@@ -100,6 +100,8 @@ fn appoint(server: &mut PartitionServer<NoWorker>, epoch: u64, now: Time) {
         name: "db".to_string(),
         kind: "head-only".to_string(),
         caps: TreeCaps::DEFAULT,
+        group: 1,
+        line: 0,
     };
     let promise = Message::Promise {
         partition_id: PARTITION,
@@ -151,6 +153,8 @@ fn the_log_s_costs() {
                 base_index: head.0,
                 base_root: head.1,
                 root: Some(u128::from(i) + 1),
+                group: 1,
+                oldest: None,
             };
             let sent = hand(&mut server, NodeId(1000), i, commit, now);
             let job = sent

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockKey, BlockStore};
+use crate::lookup::LookupConfig;
 use crate::test_support::{
     Rng, SimCluster, ask, block_of, chunk_from, locate, read_from, sim_lookup_config,
     tiny_server_config,
@@ -11,7 +12,7 @@ use crate::test_support::{
 use crate::transport::Endpoint;
 use crate::transport::sim::{SimConfig, SimEndpoint};
 use crate::wire::{
-    AllocId, BlockState, Message, NodeId, allocation_checksum, crc32c, encode_frame,
+    AllocId, BlockState, Message, NO_GROUP, NodeId, allocation_checksum, crc32c, encode_frame,
 };
 
 pub(super) fn cluster_with(name: &str, server: BlockServerConfig) -> SimCluster {
@@ -22,12 +23,18 @@ pub(super) fn cluster(name: &str) -> SimCluster {
     cluster_with(name, tiny_server_config())
 }
 
-/// Blocks that age quickly, so that seals start on their own.
-pub(super) fn aging() -> BlockServerConfig {
-    BlockServerConfig {
+/// `lookup` with the seal of every block started a second after it was created.
+pub(super) fn aging(lookup: LookupConfig) -> LookupConfig {
+    LookupConfig {
         max_open_age: Duration::from_secs(1),
-        ..tiny_server_config()
+        ..lookup
     }
+}
+
+/// A cluster whose blocks are sealed a second after they are created.
+pub(super) fn cluster_aging(name: &str, server: BlockServerConfig) -> SimCluster {
+    let lookup = aging(sim_lookup_config());
+    SimCluster::new(name, SimConfig::default(), 3, server, lookup)
 }
 
 pub(super) type Written = Vec<(BlockKey, Vec<u8>)>;
@@ -115,6 +122,7 @@ pub(super) fn orphan(probe: &SimEndpoint, server: NodeId, id: AllocId, bytes: &[
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, bytes),
         bytes: bytes.to_vec(),
+        group: NO_GROUP,
     };
     ask(probe, server, message)
 }

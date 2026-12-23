@@ -29,7 +29,7 @@ fn bottom(tree: &BTree<TestStore>, at: Snapshot) -> Vec<(u128, Option<BlockKey>,
 }
 
 /// The branches of version `at`.
-fn branches(tree: &BTree<TestStore>, at: Snapshot) -> HashSet<BlockKey> {
+pub(super) fn branches(tree: &BTree<TestStore>, at: Snapshot) -> HashSet<BlockKey> {
     let mut blocks = HashSet::new();
     if let Some(root) = at.root() {
         dump(tree.store(), root).blocks(&mut blocks);
@@ -53,7 +53,11 @@ fn changed(
 
 /// Versions of a tree of records `0..keys`, each made by a few random edits from an earlier
 /// one, so that they share leaves and branches in many ways, the empty tree the first.
-fn random_versions(rng: &mut Rng, keys: u64, count: usize) -> (BTree<TestStore>, Vec<Snapshot>) {
+pub(super) fn random_versions(
+    rng: &mut Rng,
+    keys: u64,
+    count: usize,
+) -> (BTree<TestStore>, Vec<Snapshot>) {
     let mut config = BTreeConfig::new(8, 4 + rng.below(3) as usize);
     config.small_hole_cutoff = [0, 8][rng.below(2) as usize];
     let mut tree = BTree::with_config(TestStore::new(), config).unwrap();
@@ -126,7 +130,7 @@ fn the_records_listed_are_those_the_dumped_versions_hold_differently() {
 }
 
 /// A stored tree of 200 records of 20 bytes, and the version after `edit`.
-fn two_versions(
+pub(super) fn two_versions(
     edit: impl FnOnce(&mut BTree<TestStore>),
 ) -> (BTree<TestStore>, Snapshot, Snapshot) {
     let mut tree = BTree::with_config(TestStore::new(), BTreeConfig::new(8, 6)).unwrap();

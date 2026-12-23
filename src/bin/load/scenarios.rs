@@ -9,6 +9,7 @@ use magoidb::block_store::{BlockKey, BlockStore};
 use magoidb::btree::{BTree, BTreeConfig, RecordKey};
 use magoidb::model::{Change, named};
 use magoidb::partition::{CommitError, PartitionError, TreeCaps, tree_config};
+use magoidb::wire::NO_GROUP;
 
 use crate::Result;
 use crate::clients::{Op, Rng, Sample, reader, reader_once, timed, unlimited, writer};
@@ -361,10 +362,15 @@ pub(crate) fn commits(options: &Options) -> Result<()> {
             rejected.load(Ordering::Relaxed)
         );
         let tree = tree_height(&cluster, "p0")?;
-        details.push((label, cluster.take_counters(), elapsed, tree));
+        let counters = cluster.take_counters();
+        let lag = cluster.sweeper_lag(partitions)?;
+        details.push((label, counters, elapsed, tree, lag));
     }
-    for (label, counters, elapsed, tree) in details {
+    for (label, counters, elapsed, tree, lag) in details {
         println!("-- {label}:");
+        if let Some(lag) = lag {
+            println!("  the sweeper: {lag}");
+        }
         println!("  the tree of p0 at the end: {tree}");
         print_services(&counters, elapsed, 4, false);
     }
@@ -400,6 +406,7 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
     let mut store = Some(cluster.store());
     let mut tree = None;
     let mut head = None;
+    let mut group = NO_GROUP;
     let mut k = 0u128;
     let bytes = [b'x'; 100];
     Box::new(move || {
@@ -410,8 +417,10 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
                 .map_err(|e| format!("tree: {e}"))?;
             tree = Some(t);
             head = Some(h);
+            group = info.group;
         }
         let tree = tree.as_mut().unwrap();
+        tree.store().begin_work(group);
         let key = RecordKey::from_u128(((client as u128) << 64) | k);
         k += 1;
         loop {
@@ -422,7 +431,7 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
             named::write_metadata(tree, base.index, &[(key, Change::Replaced)])
                 .map_err(|e| format!("edit: {e}"))?;
             let root = tree.flush().map_err(|e| format!("flush: {e}"))?.root();
-            match partitions.commit(&name, base, root) {
+            match partitions.commit(&name, base, root, tree.store().written()) {
                 Ok(new_head) => {
                     head = Some(new_head);
                     return Ok(true);

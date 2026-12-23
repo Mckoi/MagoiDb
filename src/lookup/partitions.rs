@@ -29,10 +29,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use super::LookupService;
 use super::journal::Record;
+use super::{LISTED_AT_ONCE, LookupService};
 use crate::service::Outbox;
-use crate::wire::{HeldPartition, Message, NodeId, PartitionMeta, Time, TreeCaps};
+use crate::wire::{HeldPartition, ListedPartition, Message, NodeId, PartitionMeta, Time, TreeCaps};
 
 /// One partition.
 #[derive(Debug)]
@@ -193,6 +193,44 @@ impl Partitions {
             .collect()
     }
 
+    /// Whether any partition is in `group`.
+    pub(super) fn has_group(&self, group: u32) -> bool {
+        self.table.values().any(|p| p.meta.group == group)
+    }
+
+    /// The partitions with an id above `after`, as many as one reply lists.
+    pub(super) fn list(&self, after: u64) -> Message {
+        let mut rest = self.table.range(after.saturating_add(1)..);
+        let partitions: Vec<ListedPartition> = (rest.by_ref().take(LISTED_AT_ONCE))
+            .map(|(&partition_id, p)| ListedPartition {
+                partition_id,
+                group: p.meta.group,
+                name: p.meta.name.clone(),
+            })
+            .collect();
+        Message::PartitionList {
+            partitions,
+            done: rest.next().is_none(),
+        }
+    }
+
+    /// Each partition that has a primary: its id, group and epoch, and the primary.
+    pub(super) fn primaries(&self) -> impl Iterator<Item = (u64, u32, u64, NodeId)> + '_ {
+        (self.table.iter()).filter_map(|(&id, p)| Some((id, p.meta.group, p.epoch, p.primary?)))
+    }
+
+    /// The group a new partition goes to: the one of `1..=groups` with the fewest
+    /// partitions, or the first of those if several have as few.
+    fn emptiest_group(&self, groups: u32) -> u32 {
+        let mut sizes: BTreeMap<u32, usize> = BTreeMap::new();
+        for p in self.table.values() {
+            *sizes.entry(p.meta.group).or_default() += 1;
+        }
+        (1..=groups)
+            .min_by_key(|group| sizes.get(group).copied().unwrap_or(0))
+            .expect("at least one group")
+    }
+
     /// Whether `server` is a known partition server.
     pub(super) fn knows(&self, server: NodeId) -> bool {
         self.servers.contains_key(&server)
@@ -276,12 +314,15 @@ impl LookupService {
         let start = self.partitions.cursor % live.len();
         let members: Vec<NodeId> = (0..n).map(|i| live[(start + i) % live.len()]).collect();
         let partition_id = self.partitions.next_id;
+        let group = self.partitions.emptiest_group(self.config.groups);
         let record = Record::PartitionCreated {
             partition_id,
             meta: PartitionMeta {
                 name: name.to_string(),
                 kind: kind.to_string(),
                 caps,
+                group,
+                line: self.lines.of(group),
             },
             members,
         };
@@ -302,6 +343,7 @@ impl LookupService {
             partition_id: id,
             kind: p.meta.kind.clone(),
             caps: p.meta.caps,
+            group: p.meta.group,
             epoch: p.epoch,
             primary: p.primary,
             members: p.members.clone(),

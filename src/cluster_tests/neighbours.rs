@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use super::support::{cluster_with, wait_until_sealed};
+use super::support::{cluster_aging, wait_until_sealed};
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{ClientConfig, ClusterBlockStore};
 use crate::btree::{BTree, BTreeConfig, RecordKey};
@@ -17,10 +17,9 @@ fn neighbours_come_with_chunk_replies() {
         hard_limit: 6144,
         max_allocation: 1024,
         chunk_size: 512,
-        max_open_age: Duration::from_secs(1),
         ..tiny_server_config()
     };
-    let mut c = cluster_with("neighbours", server);
+    let mut c = cluster_aging("neighbours", server);
     let probe = c.endpoint();
     let config = BTreeConfig::new(64, 8);
     let mut rng = Rng::new(8);

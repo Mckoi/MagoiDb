@@ -6,6 +6,12 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::transport::sim::{SimConfig, SimEndpoint, SimNetwork};
 
+/// The report of a client that works for the partition's group and wrote no block.
+const WRITTEN: Written = Written {
+    group: 1,
+    oldest: None,
+};
+
 /// The next frame at `endpoint`: its sender, request id and message.
 fn next(endpoint: &SimEndpoint) -> (NodeId, u64, Message) {
     let (_, frame) = endpoint.recv(Duration::from_secs(10)).expect("a frame");
@@ -29,6 +35,7 @@ fn located(primary: NodeId, epoch: u64) -> Message {
         epoch,
         primary: Some(primary),
         members: vec![NodeId(500), NodeId(501)],
+        group: 1,
     }
 }
 
@@ -48,11 +55,14 @@ fn resume_takes_only_the_answers_of_the_primary_it_asks_now() {
     let pending = PendingCommit {
         name: "db".to_string(),
         commit_id: (1 << 32) | 1,
-        base: Head {
-            index: 1,
-            root: None,
-        },
-        root: Some(BlockKey::from_u128(5)),
+        proposed: Box::new(Proposed {
+            base: Head {
+                index: 1,
+                root: None,
+            },
+            root: Some(BlockKey::from_u128(5)),
+            written: WRITTEN,
+        }),
     };
     let answer = Arc::new(Mutex::new(None));
     let out = answer.clone();
@@ -108,10 +118,10 @@ fn two_commits(network: &SimNetwork) -> Arc<Mutex<Vec<Result<Head, CommitError>>
     let out = answers.clone();
     network.start_thread(move |a, _| {
         let mut client = PartitionClient::new(a, NodeId::LOOKUP, quick());
-        let first = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)));
+        let first = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)), WRITTEN);
         let base = first.clone().unwrap_or(Head::EMPTY);
         out.lock().unwrap().push(first);
-        let second = client.commit("db", base, Some(BlockKey::from_u128(6)));
+        let second = client.commit("db", base, Some(BlockKey::from_u128(6)), WRITTEN);
         out.lock().unwrap().push(second);
     });
     answers
@@ -267,6 +277,7 @@ fn located_without_primary() -> Message {
             epoch,
             primary: None,
             members,
+            group: 1,
         },
         _ => unreachable!(),
     }
@@ -362,7 +373,7 @@ fn commit_timeout_ends_the_pauses_when_no_primary_comes() {
         let read = client.endpoint.now().since(started);
         out.lock().unwrap().push((format!("{head:?}"), read));
         let started = client.endpoint.now();
-        let commit = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)));
+        let commit = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)), WRITTEN);
         let committed = client.endpoint.now().since(started);
         let commit = match commit {
             Err(CommitError::InDoubt(_)) => "in doubt".to_string(),

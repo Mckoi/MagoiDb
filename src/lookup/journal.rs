@@ -16,18 +16,28 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::service::{FileSync, names};
-use crate::wire::{NodeId, PartitionMeta, Reader, WireError, Writer, crc32c};
+use crate::wire::{NodeId, PartitionMeta, Reader, Time, WireError, Writer, crc32c};
 
 /// One change to the lookup service's durable state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Record {
     /// Client ids below `upto` may have been issued.
     ClientIdsReserved { upto: u32 },
-    /// A block was created on these servers.
-    BlockCreated { block_id: u64, servers: Vec<NodeId> },
+    /// A block of `group`, or of none, was created on these servers at `at`.
+    BlockCreated {
+        block_id: u64,
+        group: u32,
+        at: Time,
+        servers: Vec<NodeId>,
+    },
     /// A block left the open pool to be sealed, or a sealed block that no live server
     /// holds is sealed again.
     SealStarted { block_id: u64 },
+    /// A server of the block's set had frozen it by `at`, so no write to it can count any
+    /// more.
+    BlockClosed { block_id: u64, at: Time },
+    /// The line of `group` was set at `at` (see [`line`](super::line)).
+    LinePicked { group: u32, line: u64, at: Time },
     /// A block's sealed version, named by its length and checksum.
     Sealed {
         block_id: u64,
@@ -81,6 +91,8 @@ const EPOCH_STARTED: u8 = 9;
 const PRIMARY_APPOINTED: u8 = 10;
 const BLOCK_SERVERS: u8 = 11;
 const PARTITION_MEMBERS: u8 = 12;
+const BLOCK_CLOSED: u8 = 13;
+const LINE_PICKED: u8 = 14;
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
@@ -90,14 +102,32 @@ impl Record {
                 w.u8(CLIENT_IDS_RESERVED);
                 w.u32(*upto);
             }
-            Record::BlockCreated { block_id, servers } => {
+            Record::BlockCreated {
+                block_id,
+                group,
+                at,
+                servers,
+            } => {
                 w.u8(BLOCK_CREATED);
                 w.u64(*block_id);
+                w.u32(*group);
+                w.u64(at.0);
                 w.nodes(servers);
             }
             Record::SealStarted { block_id } => {
                 w.u8(SEAL_STARTED);
                 w.u64(*block_id);
+            }
+            Record::BlockClosed { block_id, at } => {
+                w.u8(BLOCK_CLOSED);
+                w.u64(*block_id);
+                w.u64(at.0);
+            }
+            Record::LinePicked { group, line, at } => {
+                w.u8(LINE_PICKED);
+                w.u32(*group);
+                w.u64(*line);
+                w.u64(at.0);
             }
             Record::Sealed {
                 block_id,
@@ -176,9 +206,20 @@ impl Record {
             CLIENT_IDS_RESERVED => Record::ClientIdsReserved { upto: r.u32()? },
             BLOCK_CREATED => Record::BlockCreated {
                 block_id: r.u64()?,
+                group: r.u32()?,
+                at: Time(r.u64()?),
                 servers: r.nodes()?,
             },
             SEAL_STARTED => Record::SealStarted { block_id: r.u64()? },
+            BLOCK_CLOSED => Record::BlockClosed {
+                block_id: r.u64()?,
+                at: Time(r.u64()?),
+            },
+            LINE_PICKED => Record::LinePicked {
+                group: r.u32()?,
+                line: r.u64()?,
+                at: Time(r.u64()?),
+            },
             SEALED => Record::Sealed {
                 block_id: r.u64()?,
                 length: r.u64()?,

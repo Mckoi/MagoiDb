@@ -3,11 +3,13 @@
 
 use std::fmt;
 use std::ops::{Bound, RangeBounds};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::pool::Lease;
 use super::{BlockStore, Connector, Error, LocalConnector, Partition, Record, Store, Tx};
 use crate::btree::{self, BTree, RecordKey, StopFlag};
 use crate::partition::Head;
+use crate::wire::Time;
 
 /// A read-only tree at one committed entry. It never changes, since blocks never
 /// change and the tree never frees them, so it can be kept as long as wanted. It holds
@@ -145,6 +147,22 @@ impl<C: Connector> Partition<C> {
         let mut lease = self.engine.lease();
         let head = lease.partitions.entry(self.name(), index)?;
         Ok(View::open(self.clone(), lease, head))
+    }
+
+    /// The version that was the newest at `time`. Pass its index to
+    /// [`view_at`](Self::view_at) to read it.
+    ///
+    /// It is the last committed entry whose time is not after `time`. An entry's time is
+    /// the clock of the primary's computer when the entry was added. If that clock is set
+    /// back, the entry takes the time of the entry before it, so times never go down. The
+    /// call fails with [`PartitionError::NotFound`](super::PartitionError::NotFound) if the
+    /// partition had no entry at `time`.
+    pub fn version_at(&self, time: SystemTime) -> Result<Head, Error> {
+        // A time before 1970 is before every entry's.
+        let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        let mut lease = self.engine.lease();
+        Ok(lease.partitions.version_at(self.name(), Time(ms))?)
     }
 }
 

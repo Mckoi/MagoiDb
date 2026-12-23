@@ -20,6 +20,8 @@ use crate::wire::{Message, NodeId, Outcome, decode_frame, encode_frame};
 pub(crate) struct WorkerSetup<S: BlockStore> {
     /// The lookup service, for the block client.
     pub(crate) lookup: NodeId,
+    /// The partition's group. Merged trees are written to its blocks.
+    pub(crate) group: u32,
     pub(crate) tree: BTreeConfig,
     pub(crate) client: ClientConfig,
     pub(crate) evaluate_timeout: Duration,
@@ -71,13 +73,16 @@ pub(crate) fn run<E: Endpoint>(jobs: E, blocks: E, setup: WorkerSetup<ClusterBlo
                     between: between.map(|roots| roots.into_iter().map(snapshot).collect()),
                 };
                 let outcome = match &mut tree {
-                    Some(tree) => evaluate(
-                        &jobs,
-                        tree,
-                        function.as_mut(),
-                        &job_proposal,
-                        setup.evaluate_timeout,
-                    ),
+                    Some(tree) => {
+                        tree.store().begin_work(setup.group);
+                        evaluate(
+                            &jobs,
+                            tree,
+                            function.as_mut(),
+                            &job_proposal,
+                            setup.evaluate_timeout,
+                        )
+                    }
                     // The partition's caps make no valid tree.
                     None => Outcome::Failed,
                 };

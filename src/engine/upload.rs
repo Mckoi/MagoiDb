@@ -40,6 +40,7 @@ impl<C: Connector> Upload<C> {
             .store
             .take()
             .expect("an idle set has its block client");
+        store.begin_work(partition.info.group);
         let config = BTreeConfig {
             memory_budget: partition.tree.memory_budget.min(MEMORY),
             ..partition.tree.clone()
@@ -88,6 +89,7 @@ impl<C: Connector> Upload<C> {
         Ok(Uploaded {
             partition: self.partition.info.id,
             root: tree.flush()?.root(),
+            oldest: tree.store().written().oldest,
             len: self.len,
         })
     }
@@ -117,6 +119,8 @@ pub struct Uploaded {
     /// The partition's id: the leaves are of its caps.
     partition: u64,
     root: Option<BlockKey>,
+    /// The oldest block that holds any of the bytes.
+    oldest: Option<u64>,
     len: u64,
 }
 
@@ -134,8 +138,14 @@ impl Uploaded {
         self.partition == partition.info.id
     }
 
+    /// The oldest block that holds any of the bytes. A transaction that adopts the upload
+    /// counts it among the blocks it wrote.
+    pub(super) fn oldest(&self) -> Option<u64> {
+        self.oldest
+    }
+
     /// The version its bytes are in.
-    pub(super) fn at(&self) -> Snapshot {
+    pub(crate) fn at(&self) -> Snapshot {
         Snapshot::at(self.root)
     }
 }

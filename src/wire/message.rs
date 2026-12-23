@@ -5,7 +5,8 @@ use super::partition::{
     CommitRejection, ENTRY_LEN, HELD_LEN, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps,
 };
 use super::runs::{MAX_LIST_IDS, Piece, RUN_LEN, Run};
-use super::{NodeId, Reader, WireError, Writer};
+use super::sweep::{ListedBlock, ListedPartition, Sweep};
+use super::{NodeId, Reader, Time, WireError, Writer};
 
 /// The state of a block, as the lookup service records it or a block server reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +63,13 @@ pub enum RejectReason {
     /// The server could not write its file, or, answering a partition's `GetEntry`,
     /// read the entry from its old file.
     Io,
+    /// The block belongs to another group than the one the client writes for. Only a fault
+    /// in a client causes this.
+    WrongGroup,
 }
 
 impl RejectReason {
-    const ALL: [RejectReason; 7] = [
+    const ALL: [RejectReason; 8] = [
         RejectReason::Corrupt,
         RejectReason::TooLarge,
         RejectReason::Conflict,
@@ -73,6 +77,7 @@ impl RejectReason {
         RejectReason::NotOpen,
         RejectReason::Full,
         RejectReason::Io,
+        RejectReason::WrongGroup,
     ];
 }
 
@@ -95,10 +100,13 @@ pub enum Message {
     ClientRegistered {
         client_id: u32,
     },
-    /// Asks for an open block to write to. `full` names a block the client found full,
-    /// which leaves the pool and is sealed. `failed` names a block a write just failed
-    /// on, which the client would rather not be given again.
+    /// Asks for an open block of `group` to write to. `full` names a block that the client
+    /// found full. It may be of any group. It leaves its pool and is sealed. `failed` names
+    /// a block on which a write just failed, and which the client would rather not be given
+    /// again. The answer is `BlockAssigned`, `NoServers`, or `NotFound` if there is no such
+    /// group.
     NextBlock {
+        group: u32,
         full: Option<u64>,
         failed: Option<u64>,
     },
@@ -119,6 +127,28 @@ pub enum Message {
     },
     /// No such block, or no such allocation.
     NotFound,
+    /// Asks for the partitions with an id above `after`. Answered with a `PartitionList`,
+    /// in order of id.
+    ListPartitions {
+        after: u64,
+    },
+    /// `done` says that no partition comes after these.
+    PartitionList {
+        partitions: Vec<ListedPartition>,
+        done: bool,
+    },
+    /// Asks for the blocks of `group` with the id `from` or above. Answered with a
+    /// `BlockList`, in order of id.
+    ListBlocks {
+        group: u32,
+        from: u64,
+    },
+    /// The group's line now, and its blocks. `done` says that no block comes after these.
+    BlockList {
+        line: u64,
+        blocks: Vec<ListedBlock>,
+        done: bool,
+    },
     /// Asks how many servers of each kind are alive.
     CountServers,
     /// The block servers and partition servers heard from within the heartbeat
@@ -143,15 +173,17 @@ pub enum Message {
     Reregister,
 
     // A client to a block server.
-    /// Creates an empty open block. Repeatable.
+    /// Creates an empty open block of `group`. Repeatable, for the same group.
     NewBlock {
         block_id: u64,
+        group: u32,
     },
     /// The block exists.
     Ok,
-    /// Stores an allocation.
+    /// Stores an allocation in a block of `group`.
     WriteTo {
         alloc_id: u128,
+        group: u32,
         checksum: u32,
         bytes: Vec<u8>,
     },
@@ -184,7 +216,17 @@ pub enum Message {
     },
 
     // Sealing and repair.
-    /// A block server asks for a block that has been open too long to be sealed.
+    /// Asks a block server how much a block it holds has stored in it.
+    MeasureBlock {
+        block_id: u64,
+    },
+    /// The bytes of the block's allocations, each counted with the 12 bytes that a sealed
+    /// file adds to it.
+    BlockMeasured {
+        block_id: u64,
+        bytes: u64,
+    },
+    /// Asks the lookup service to seal an open block now. Tests and tools send it.
     RequestSeal {
         block_id: u64,
     },
@@ -348,6 +390,7 @@ pub enum Message {
         partition_id: u64,
         kind: String,
         caps: TreeCaps,
+        group: u32,
         epoch: u64,
         primary: Option<NodeId>,
         members: Vec<NodeId>,
@@ -421,6 +464,21 @@ pub enum Message {
         promise: u64,
     },
 
+    // The lookup service and a partition's primary.
+    /// Asks for an entry whose line is `line` or above to be added to the partition's log.
+    /// It is answered `LineMoved` once such an entry is committed, and until then not at
+    /// all.
+    MoveLine {
+        partition_id: u64,
+        epoch: u64,
+        line: u64,
+    },
+    /// The last committed entry of the partition's log has the line `line`.
+    LineMoved {
+        partition_id: u64,
+        line: u64,
+    },
+
     // A client and a partition's primary.
     GetHead {
         partition_id: u64,
@@ -435,13 +493,31 @@ pub enum Message {
         partition_id: u64,
         index: u64,
     },
+    /// Asks for the version that was the newest at `time`, which is the last committed entry
+    /// added at that time or before. The answer is `Entry`, or `NotFound` if there was none.
+    GetVersion {
+        partition_id: u64,
+        time: Time,
+    },
     /// A committed entry. Answered `NotFound` past the head.
     Entry {
         index: u64,
         root: Option<u128>,
     },
+    /// Asks for the committed entries from `from` on, as many as one reply holds.
+    GetEntries {
+        partition_id: u64,
+        from: u64,
+    },
+    /// Committed entries in order, none if `from` is past the head. `head` is the index of
+    /// the last committed entry.
+    Entries {
+        head: u64,
+        entries: Vec<LogEntry>,
+    },
     /// Asks for `root`, built on the entry `base_index` whose root is `base_root`, to
-    /// be added.
+    /// be added. The client wrote its blocks for `group`. `oldest` is the oldest block it
+    /// stored anything in, or `None` if it stored nothing.
     Commit {
         partition_id: u64,
         epoch: u64,
@@ -449,6 +525,8 @@ pub enum Message {
         base_index: u64,
         base_root: Option<u128>,
         root: Option<u128>,
+        group: u32,
+        oldest: Option<u64>,
     },
     /// The commit is the entry `index`, whose root may be a merged one.
     Committed {
@@ -482,6 +560,9 @@ pub enum Message {
         job: u64,
         outcome: Outcome,
     },
+
+    // The parts of the sweeper, and who asks it.
+    Sweep(Box<Sweep>),
 }
 
 const PING: u8 = 1;
@@ -555,6 +636,18 @@ const NOT_PRIMARY: u8 = 82;
 const NOT_READY: u8 = 83;
 const EVALUATE: u8 = 84;
 const VERDICT: u8 = 85;
+const GET_VERSION: u8 = 86;
+const MOVE_LINE: u8 = 87;
+const LINE_MOVED: u8 = 88;
+const LIST_PARTITIONS: u8 = 89;
+const PARTITION_LIST: u8 = 90;
+const LIST_BLOCKS: u8 = 91;
+const BLOCK_LIST: u8 = 92;
+const MEASURE_BLOCK: u8 = 93;
+const BLOCK_MEASURED: u8 = 94;
+const GET_ENTRIES: u8 = 95;
+const ENTRIES: u8 = 96;
+const SWEEP: u8 = 97;
 
 fn encode_piece(piece: &Piece, w: &mut Writer) {
     w.u32(piece.fingerprint);
@@ -668,6 +761,18 @@ impl Message {
             Message::GetHead { .. } => GET_HEAD,
             Message::Head { .. } => HEAD,
             Message::GetEntry { .. } => GET_ENTRY,
+            Message::GetVersion { .. } => GET_VERSION,
+            Message::MoveLine { .. } => MOVE_LINE,
+            Message::LineMoved { .. } => LINE_MOVED,
+            Message::ListPartitions { .. } => LIST_PARTITIONS,
+            Message::PartitionList { .. } => PARTITION_LIST,
+            Message::ListBlocks { .. } => LIST_BLOCKS,
+            Message::BlockList { .. } => BLOCK_LIST,
+            Message::MeasureBlock { .. } => MEASURE_BLOCK,
+            Message::BlockMeasured { .. } => BLOCK_MEASURED,
+            Message::GetEntries { .. } => GET_ENTRIES,
+            Message::Entries { .. } => ENTRIES,
+            Message::Sweep(_) => SWEEP,
             Message::Entry { .. } => ENTRY,
             Message::Commit { .. } => COMMIT,
             Message::Committed { .. } => COMMITTED,
@@ -745,6 +850,18 @@ impl Message {
             GET_HEAD => "GetHead",
             HEAD => "Head",
             GET_ENTRY => "GetEntry",
+            GET_VERSION => "GetVersion",
+            MOVE_LINE => "MoveLine",
+            LINE_MOVED => "LineMoved",
+            LIST_PARTITIONS => "ListPartitions",
+            PARTITION_LIST => "PartitionList",
+            LIST_BLOCKS => "ListBlocks",
+            BLOCK_LIST => "BlockList",
+            MEASURE_BLOCK => "MeasureBlock",
+            BLOCK_MEASURED => "BlockMeasured",
+            GET_ENTRIES => "GetEntries",
+            ENTRIES => "Entries",
+            SWEEP => "Sweep",
             ENTRY => "Entry",
             COMMIT => "Commit",
             COMMITTED => "Committed",
@@ -776,7 +893,12 @@ impl Message {
                 w.u32(*partition_servers);
             }
             Message::ServerRegistered { existing_below } => w.u64(*existing_below),
-            Message::NextBlock { full, failed } => {
+            Message::NextBlock {
+                group,
+                full,
+                failed,
+            } => {
+                w.u32(*group);
                 w.option_u64(*full);
                 w.option_u64(*failed);
             }
@@ -784,8 +906,65 @@ impl Message {
                 w.u64(*block_id);
                 w.nodes(servers);
             }
+            Message::MoveLine {
+                partition_id,
+                epoch,
+                line,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(*line);
+            }
+            Message::LineMoved { partition_id, line } => {
+                w.u64(*partition_id);
+                w.u64(*line);
+            }
+            Message::ListPartitions { after } => w.u64(*after),
+            Message::PartitionList { partitions, done } => {
+                w.bool(*done);
+                w.u32(partitions.len() as u32);
+                for p in partitions {
+                    w.u64(p.partition_id);
+                    w.u32(p.group);
+                    w.name(&p.name);
+                }
+            }
+            Message::ListBlocks { group, from } => {
+                w.u32(*group);
+                w.u64(*from);
+            }
+            Message::BlockList { line, blocks, done } => {
+                w.u64(*line);
+                w.bool(*done);
+                w.u32(blocks.len() as u32);
+                for b in blocks {
+                    w.u64(b.block_id);
+                    b.state.encode(w);
+                    w.nodes(&b.servers);
+                }
+            }
+            Message::MeasureBlock { block_id } => w.u64(*block_id),
+            Message::BlockMeasured { block_id, bytes } => {
+                w.u64(*block_id);
+                w.u64(*bytes);
+            }
+            Message::GetEntries { partition_id, from } => {
+                w.u64(*partition_id);
+                w.u64(*from);
+            }
+            Message::Entries { head, entries } => {
+                w.u64(*head);
+                w.u32(entries.len() as u32);
+                for entry in entries {
+                    entry.encode(w);
+                }
+            }
+            Message::Sweep(sweep) => sweep.encode(w),
+            Message::NewBlock { block_id, group } => {
+                w.u64(*block_id);
+                w.u32(*group);
+            }
             Message::Locate { block_id }
-            | Message::NewBlock { block_id }
             | Message::RequestSeal { block_id }
             | Message::Freeze { block_id }
             | Message::Drop { block_id } => w.u64(*block_id),
@@ -807,10 +986,16 @@ impl Message {
             }
             Message::WriteTo {
                 alloc_id,
+                group,
                 checksum,
                 bytes,
+            } => {
+                w.u128(*alloc_id);
+                w.u32(*group);
+                w.u32(*checksum);
+                w.bytes(bytes);
             }
-            | Message::Allocation {
+            Message::Allocation {
                 alloc_id,
                 checksum,
                 bytes,
@@ -1016,6 +1201,7 @@ impl Message {
                 partition_id,
                 kind,
                 caps,
+                group,
                 epoch,
                 primary,
                 members,
@@ -1023,6 +1209,7 @@ impl Message {
                 w.u64(*partition_id);
                 w.name(kind);
                 caps.encode(w);
+                w.u32(*group);
                 w.u64(*epoch);
                 w.option_u64(primary.map(|p| p.0));
                 w.nodes(members);
@@ -1128,6 +1315,10 @@ impl Message {
                 w.u64(*partition_id);
                 w.u64(*index);
             }
+            Message::GetVersion { partition_id, time } => {
+                w.u64(*partition_id);
+                w.u64(time.0);
+            }
             Message::Entry { index, root } | Message::Committed { index, root } => {
                 w.u64(*index);
                 w.option_u128(*root);
@@ -1139,6 +1330,8 @@ impl Message {
                 base_index,
                 base_root,
                 root,
+                group,
+                oldest,
             } => {
                 w.u64(*partition_id);
                 w.u64(*epoch);
@@ -1146,6 +1339,8 @@ impl Message {
                 w.u64(*base_index);
                 w.option_u128(*base_root);
                 w.option_u128(*root);
+                w.u32(*group);
+                w.option_u64(*oldest);
             }
             Message::CommitRejected {
                 reason,
@@ -1198,6 +1393,7 @@ impl Message {
                 client_id: r.u32()?,
             },
             NEXT_BLOCK => Message::NextBlock {
+                group: r.u32()?,
                 full: r.option_u64()?,
                 failed: r.option_u64()?,
             },
@@ -1230,10 +1426,14 @@ impl Message {
             },
             HEARTBEAT => Message::Heartbeat,
             REREGISTER => Message::Reregister,
-            NEW_BLOCK => Message::NewBlock { block_id: r.u64()? },
+            NEW_BLOCK => Message::NewBlock {
+                block_id: r.u64()?,
+                group: r.u32()?,
+            },
             OK => Message::Ok,
             WRITE_TO => Message::WriteTo {
                 alloc_id: r.u128()?,
+                group: r.u32()?,
                 checksum: r.u32()?,
                 bytes: r.bytes()?,
             },
@@ -1381,6 +1581,7 @@ impl Message {
                 partition_id: r.u64()?,
                 kind: r.name()?,
                 caps: TreeCaps::decode(r)?,
+                group: r.u32()?,
                 epoch: r.u64()?,
                 primary: r.option_u64()?.map(NodeId),
                 members: r.nodes()?,
@@ -1469,6 +1670,72 @@ impl Message {
                 partition_id: r.u64()?,
                 index: r.u64()?,
             },
+            MOVE_LINE => Message::MoveLine {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                line: r.u64()?,
+            },
+            LINE_MOVED => Message::LineMoved {
+                partition_id: r.u64()?,
+                line: r.u64()?,
+            },
+            LIST_PARTITIONS => Message::ListPartitions { after: r.u64()? },
+            PARTITION_LIST => {
+                let done = r.bool()?;
+                let partitions = (0..r.count(14)?).map(|_| {
+                    Ok(ListedPartition {
+                        partition_id: r.u64()?,
+                        group: r.u32()?,
+                        name: r.name()?,
+                    })
+                });
+                Message::PartitionList {
+                    partitions: partitions.collect::<Result<_, WireError>>()?,
+                    done,
+                }
+            }
+            LIST_BLOCKS => Message::ListBlocks {
+                group: r.u32()?,
+                from: r.u64()?,
+            },
+            BLOCK_LIST => {
+                let line = r.u64()?;
+                let done = r.bool()?;
+                let blocks = (0..r.count(13)?).map(|_| {
+                    Ok(ListedBlock {
+                        block_id: r.u64()?,
+                        state: BlockState::decode(r)?,
+                        servers: r.nodes()?,
+                    })
+                });
+                Message::BlockList {
+                    line,
+                    blocks: blocks.collect::<Result<_, WireError>>()?,
+                    done,
+                }
+            }
+            MEASURE_BLOCK => Message::MeasureBlock { block_id: r.u64()? },
+            BLOCK_MEASURED => Message::BlockMeasured {
+                block_id: r.u64()?,
+                bytes: r.u64()?,
+            },
+            GET_ENTRIES => Message::GetEntries {
+                partition_id: r.u64()?,
+                from: r.u64()?,
+            },
+            ENTRIES => {
+                let head = r.u64()?;
+                let entries = (0..r.count(ENTRY_LEN)?).map(|_| LogEntry::decode(r));
+                Message::Entries {
+                    head,
+                    entries: entries.collect::<Result<_, WireError>>()?,
+                }
+            }
+            SWEEP => Message::Sweep(Box::new(Sweep::decode(r)?)),
+            GET_VERSION => Message::GetVersion {
+                partition_id: r.u64()?,
+                time: Time(r.u64()?),
+            },
             ENTRY => Message::Entry {
                 index: r.u64()?,
                 root: r.option_u128()?,
@@ -1480,6 +1747,8 @@ impl Message {
                 base_index: r.u64()?,
                 base_root: r.option_u128()?,
                 root: r.option_u128()?,
+                group: r.u32()?,
+                oldest: r.option_u64()?,
             },
             COMMITTED => Message::Committed {
                 index: r.u64()?,

@@ -2,7 +2,8 @@
 //!
 //! Addresses are fixed, because the lookup journal and the partition logs keep them:
 //! the lookup service is at 0, block server `i` at `1 + i`, partition server `i` at
-//! `2^16 + i`, and clients from `2^24` up to below `2^32`, where [`LocalHost`]'s
+//! `2^16 + i`, the sweeper just below `2^24`, and clients from `2^24` up to below `2^32`,
+//! where [`LocalHost`]'s
 //! worker addresses start. Each server's directory is named by its number, so a
 //! restart from the same directory gives each server its files and its address back.
 
@@ -20,13 +21,18 @@ use crate::block_store::ClusterBlockStore;
 use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
 use crate::partition::{PartitionServer, PartitionServerConfig, Registry};
+use crate::reclaim::{RECLAIM_DIR, ReclaimConfig, Space, Sweeper};
 use crate::service::{RunSettings, Service, names};
 use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, decode_frame, encode_frame};
 
 pub(super) const FIRST_BLOCK_SERVER: u64 = 1;
 pub(super) const FIRST_PARTITION_SERVER: u64 = 1 << 16;
+/// The collector, and after it three addresses for each marker.
+const COLLECTOR: u64 = FIRST_CLIENT - (1 << 16);
 const FIRST_CLIENT: u64 = 1 << 24;
+/// The most markers that have addresses.
+const MAX_MARKERS: usize = 1 << 14;
 /// Where [`LocalHost`] starts giving out worker addresses.
 const CLIENTS_END: u64 = 1 << 32;
 
@@ -48,6 +54,10 @@ pub struct LocalConfig {
     pub registry: Registry<ClusterBlockStore<LocalEndpoint>>,
     /// The clients' settings.
     pub settings: Settings,
+    /// The settings of the sweeper, which finds out what space is still in use. Its
+    /// `unfinished_for` and `sweep_every` take the place of the lookup service's
+    /// `unfinished_for` and `line_every`.
+    pub reclaim: ReclaimConfig,
     /// How long [`Engine::local`] waits for every server to register.
     pub start_timeout: Duration,
     /// How often each service ticks.
@@ -72,6 +82,7 @@ impl Default for LocalConfig {
             partition_server: PartitionServerConfig::default(),
             registry: Registry::new(),
             settings: Settings::default(),
+            reclaim: ReclaimConfig::default(),
             start_timeout: Duration::from_secs(20),
             tick: Duration::from_millis(10),
             sync_thread: false,
@@ -157,9 +168,13 @@ impl LocalConfig {
         if self.block_servers as u64 >= FIRST_PARTITION_SERVER - FIRST_BLOCK_SERVER {
             return refuse("too many block servers for their addresses");
         }
-        if self.partition_servers as u64 >= FIRST_CLIENT - FIRST_PARTITION_SERVER {
+        if self.partition_servers as u64 >= COLLECTOR - FIRST_PARTITION_SERVER {
             return refuse("too many partition servers for their addresses");
         }
+        if self.reclaim.markers > MAX_MARKERS {
+            return refuse("too many markers for their addresses");
+        }
+        self.reclaim.validate().or_else(refuse)?;
         if self.tick.is_zero() {
             return refuse("the tick must be longer than zero");
         }
@@ -173,6 +188,9 @@ impl LocalConfig {
 pub struct LocalConnector {
     network: LocalNetwork,
     next: AtomicU64,
+    /// The system's sweeper, if it has one. The engine drops the connector, and so stops the
+    /// sweeper, before it stops the services.
+    sweeper: Option<Sweeper>,
 }
 
 impl Connector for LocalConnector {
@@ -287,7 +305,13 @@ impl Engine<LocalConnector> {
             _lock: lock,
         };
         let run = config.run_settings();
-        let lookup = LookupService::open(dir.join(shape::LOOKUP_DIR), config.lookup.clone())?;
+        let reclaim = &config.reclaim;
+        let lookup = LookupConfig {
+            unfinished_for: reclaim.enabled.then_some(reclaim.unfinished_for),
+            line_every: reclaim.sweep_every,
+            ..config.lookup.clone()
+        };
+        let lookup = LookupService::open(dir.join(shape::LOOKUP_DIR), lookup)?;
         system.spawn(NodeId::LOOKUP, lookup, &run);
         // One host, so that every worker gets an address of its own.
         let host = LocalHost::new(network.clone());
@@ -312,12 +336,25 @@ impl Engine<LocalConnector> {
             )?;
             system.spawn(id, server, &run);
         }
+        let sweeper = if config.reclaim.enabled {
+            Some(Sweeper::start(
+                &network,
+                NodeId(COLLECTOR),
+                &dir.join(RECLAIM_DIR),
+                &config.reclaim,
+                &config.settings.block_client,
+                &config.settings.partition_client,
+            )?)
+        } else {
+            None
+        };
         // The names of the services' directories, before anything is written for a
         // client. At every start: the last may have died before its sync.
         names::sync_dir(dir, true)?;
         let connector = LocalConnector {
             network,
             next: AtomicU64::new(FIRST_CLIENT),
+            sweeper,
         };
         let engine = Self::assemble(connector, config.settings, Some(Box::new(system)));
         engine.wait_for_servers(
@@ -326,6 +363,33 @@ impl Engine<LocalConnector> {
             config.start_timeout,
         )?;
         Ok(engine)
+    }
+
+    /// What the stored bytes are used for, as the sweeper last found it. Until its first
+    /// look, a minute after the start, it knows nothing.
+    pub fn space(&self) -> Result<Space, Error> {
+        self.ask_space(false).map_err(Error::Io)
+    }
+
+    /// Has the sweeper look at everything now, and returns what the stored bytes are used
+    /// for. It reads every version it has not seen yet, and the branches of the newest one
+    /// of each partition that has changed.
+    pub fn space_now(&self) -> Result<Space, Error> {
+        self.ask_space(true).map_err(Error::Io)
+    }
+
+    fn ask_space(&self, fresh: bool) -> io::Result<Space> {
+        let connector = &self.inner.connector;
+        let Some(sweeper) = &connector.sweeper else {
+            let why = "the system runs without a sweeper";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, why));
+        };
+        let endpoint = connector.endpoint();
+        let id = endpoint.id();
+        let result = sweeper.space(&endpoint, fresh);
+        drop(endpoint);
+        connector.release(id);
+        result
     }
 }
 

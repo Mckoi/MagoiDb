@@ -32,7 +32,7 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
-pub use cluster::{ClientConfig, ClientStats, ClusterBlockStore};
+pub use cluster::{ClientConfig, ClientStats, ClusterBlockStore, Written};
 pub use memory::MemoryBlockStore;
 
 /// Identifies one block in a [`BlockStore`].

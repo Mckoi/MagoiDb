@@ -14,6 +14,8 @@ fn meta() -> PartitionMeta {
             max_branch_entries: 4,
             max_root_entries: 4,
         },
+        group: 1,
+        line: 2,
     }
 }
 
@@ -27,6 +29,10 @@ fn entry(index: u64, epoch: u64) -> LogEntry {
             (7 << 32) | index
         },
         root: (!index.is_multiple_of(4)).then_some(u128::from(index) << 70),
+        // Two entries at a time, and a line and a cut that move now and then.
+        time: Time(1000 + index / 2 * 10),
+        line: 2 + index / 5,
+        cut: index / 7,
     }
 }
 
@@ -295,7 +301,7 @@ fn moved_entries_are_read_back() {
     log.replace_from(25, &[]).unwrap();
     assert_eq!((log.len(), log.entries().len()), (25, 0));
     assert_eq!(log.last_epoch(), entry(25, 3).epoch);
-    assert_eq!(log.last_root(), entry(25, 3).root);
+    assert_eq!(log.last(), Start::from(&entry(25, 3)));
     assert_eq!(log.epoch_at(25), Some(3));
     log.append(&[entry(26, 7)]).unwrap();
     drop(log);
@@ -552,4 +558,67 @@ fn a_logs_names_are_durable_once_made() {
     assert!(other.failed());
     assert!(unmoved.failed());
     assert_eq!(unmoved.start(), 0);
+}
+
+/// The next entry repeats the line and the cut of the last one, and its time is never
+/// earlier. That holds too when the last entry has moved out of memory.
+#[test]
+fn the_next_entry_goes_on_from_the_last_one() {
+    let dir = TempDir::new("log_next_entry");
+    let path = dir.path().join("p.log");
+    let mut log = Log::create(&path, meta(), false).unwrap();
+    let first = log.next_entry(1, Time(500));
+    assert_eq!(
+        first,
+        LogEntry {
+            index: 1,
+            epoch: 1,
+            time: Time(500),
+            line: 2,
+            ..LogEntry::default()
+        }
+    );
+    log.append(&(1..=9).map(|i| entry(i, 1)).collect::<Vec<_>>())
+        .unwrap();
+    let last = entry(9, 1);
+    let next = |time| LogEntry {
+        index: 10,
+        epoch: 2,
+        commit_id: 0,
+        time,
+        ..last
+    };
+    // A clock set back, and one that goes on.
+    assert_eq!(log.next_entry(2, Time(7)), next(last.time));
+    assert_eq!(log.next_entry(2, Time(5000)), next(Time(5000)));
+    log.move_out(9).unwrap();
+    assert!(log.entries().is_empty());
+    assert_eq!(log.next_entry(2, Time(7)), next(last.time));
+    drop(log);
+    let log = Log::open(&path, false).unwrap();
+    assert_eq!(log.next_entry(2, Time(7)), next(last.time));
+}
+
+/// `index_at` finds an entry by its time, whether it is in memory or has moved out. Some of
+/// the entries share a time. No entry past the bound is found.
+#[test]
+fn an_entry_is_found_by_its_time() {
+    let dir = TempDir::new("log_index_at");
+    let mut log = Log::create(&dir.path().join("p.log"), meta(), false).unwrap();
+    assert_eq!(log.index_at(Time(u64::MAX), 0).unwrap(), 0);
+    let entries: Vec<LogEntry> = (1..=20).map(|i| entry(i, 1)).collect();
+    log.append(&entries).unwrap();
+    for moved in [0, 1, 11, 20] {
+        log.move_out(moved).unwrap();
+        for upto in [0, 1, 10, 19, 20] {
+            for time in 995..=1105 {
+                let found = log.index_at(Time(time), upto).unwrap();
+                let expected = entries[..upto as usize]
+                    .iter()
+                    .rfind(|e| e.time.0 <= time)
+                    .map_or(0, |e| e.index);
+                assert_eq!(found, expected, "{moved} moved, at {time} up to {upto}");
+            }
+        }
+    }
 }

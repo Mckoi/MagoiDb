@@ -3,6 +3,7 @@
 
 mod basics;
 mod edits;
+mod groups;
 mod handles;
 mod local;
 mod reshape;

@@ -134,6 +134,7 @@ fn run_on_local_threads(name: &str, moves: bool) {
                     let key = rk(u128::from(n) * 100 + k);
                     loop {
                         tree.reopen(head.root);
+                        tree.store().begin_work(info.group);
                         tree.write(key, 0, format!("client {n} record {k}").as_bytes())
                             .unwrap();
                         named::write_metadata(
@@ -143,7 +144,7 @@ fn run_on_local_threads(name: &str, moves: bool) {
                         )
                         .unwrap();
                         let root = tree.flush().unwrap().root();
-                        match partitions.commit("db", head, root) {
+                        match partitions.commit("db", head, root, tree.store().written()) {
                             Ok(new_head) => {
                                 head = new_head;
                                 break;

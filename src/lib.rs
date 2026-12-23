@@ -9,6 +9,7 @@ pub mod host;
 pub mod lookup;
 pub mod model;
 pub mod partition;
+pub mod reclaim;
 pub mod service;
 pub mod sql;
 pub mod transport;

@@ -93,7 +93,9 @@ impl LookupService {
             return Ok(());
         }
         self.record(Record::SealStarted { block_id })?;
-        self.pool.retain(|&b| b != block_id);
+        if let Some(pool) = self.pools.get_mut(&self.blocks[&block_id].group) {
+            pool.blocks.retain(|&b| b != block_id);
+        }
         self.seals.insert(block_id, Seal::new());
         self.drive_seal(block_id, now, out);
         Ok(())
@@ -196,7 +198,9 @@ impl LookupService {
         let all_in = servers
             .iter()
             .all(|s| lists.get(s).is_some_and(|l| l.complete().is_some()));
-        if all_in || seal.overdue {
+        let decide = all_in || seal.overdue;
+        self.note_closed(block_id, now);
+        if decide {
             self.decide(block_id, now, out);
         }
     }
@@ -463,6 +467,9 @@ impl LookupService {
         {
             return;
         }
+        // A server that sealed the block took no more writes to it, even if its answer to
+        // the freeze never came.
+        self.note_closed(block_id, now);
         // If this record is lost, the holder answers the next `Fetch` at once.
         let _ = self.record(Record::CopyHeld {
             block_id,

@@ -54,6 +54,11 @@ impl Service for FailingSync {
 
 /// A step's held messages leave after its sync. If the sync fails, none leaves, and
 /// the service stops, as the runner stops it.
+/// The time `ms` after a simulated network starts.
+fn at(ms: u64) -> Time {
+    Time(START.0 + ms)
+}
+
 #[test]
 fn a_failed_sync_sends_nothing_held_and_stops_the_service() {
     let network = SimNetwork::new(SimConfig::default());
@@ -135,7 +140,7 @@ fn a_sync_through_a_job_ends_in_its_step_and_a_failed_one_stops_the_service() {
     };
     assert_eq!(ping(1), Some(Message::Pong { token: 1 }));
     // Each round trip is two 1 ms hops: the sync took no simulated time.
-    assert_eq!(network.now(), Time(2));
+    assert_eq!(network.now(), at(2));
     assert_eq!(ping(0), None);
     assert_eq!(ping(2), None);
     assert!(!network.stop(NodeId(1)));
@@ -180,15 +185,15 @@ fn a_sync_that_takes_time_holds_its_messages_until_it_ends() {
     // Both arrive at 1 ms. The first one's sync runs from 1 to 11 ms; the second is
     // handled during it and its sync runs from 11 to 21 ms. Each pong takes 1 ms.
     send_pings(&client, &[1, 2]);
-    assert_eq!(next_pong(&network, &client, 100), Some((1, Time(12))));
-    assert_eq!(next_pong(&network, &client, 100), Some((2, Time(22))));
+    assert_eq!(next_pong(&network, &client, 100), Some((1, at(12))));
+    assert_eq!(next_pong(&network, &client, 100), Some((2, at(22))));
     // Its sync runs from 23 to 33 ms. Sent at 25 ms, 1004 appends nothing, and is
     // handled with nothing appended since that sync began, so leaves as it ends.
     send_pings(&client, &[3]);
     assert_eq!(next_pong(&network, &client, 3), None);
     send_pings(&client, &[1004]);
-    assert_eq!(next_pong(&network, &client, 100), Some((3, Time(34))));
-    assert_eq!(next_pong(&network, &client, 100), Some((1004, Time(34))));
+    assert_eq!(next_pong(&network, &client, 100), Some((3, at(34))));
+    assert_eq!(next_pong(&network, &client, 100), Some((1004, at(34))));
 }
 
 /// A failed sync that took time drops the held messages it covers, and those of the
@@ -199,7 +204,7 @@ fn a_failed_sync_that_takes_time_drops_what_was_handled_during_it() {
     network.add_service(NodeId(1), JobSync::default(), Duration::from_millis(10));
     let client = network.endpoint(NodeId(2));
     send_pings(&client, &[1]);
-    assert_eq!(next_pong(&network, &client, 100), Some((1, Time(12))));
+    assert_eq!(next_pong(&network, &client, 100), Some((1, at(12))));
     // The sync after 0 fails, from 13 to 23 ms. Sent at 15 ms, 1005 appends nothing and
     // waits for that sync alone, as 1004 does above; 5 waits for the next.
     send_pings(&client, &[0]);
@@ -240,7 +245,7 @@ fn a_reliable_network_answers_every_ping_once() {
     let (now, stale) = ping_until_answered(&network, 50);
     assert_eq!(stale, 0);
     // Each round trip takes two 1 ms hops.
-    assert_eq!(now, Time(100));
+    assert_eq!(now, at(100));
     assert_eq!(network.stats().dropped, 0);
     assert_eq!(network.stats().delivered, 100);
 }
@@ -277,7 +282,14 @@ fn runs_match_the_recorded_baseline() {
         network.add_service(NodeId(1), Echo::default(), Duration::from_millis(3));
         let (now, stale) = ping_until_answered(&network, 100);
         let s = network.stats();
-        (now.0, stale, s.sent, s.dropped, s.duplicated, s.delivered)
+        (
+            now.0 - START.0,
+            stale,
+            s.sent,
+            s.dropped,
+            s.duplicated,
+            s.delivered,
+        )
     };
     assert_eq!(run(11), (965, 11, 213, 7, 11, 217));
     assert_eq!(run(12), (763, 4, 204, 2, 4, 206));
@@ -294,7 +306,7 @@ fn a_stopped_service_answers_nothing() {
         encode_frame(0, client.id(), &Message::Ping { token: 0 }),
     );
     assert_eq!(client.recv(Duration::from_millis(50)), None);
-    assert_eq!(network.now(), Time(50));
+    assert_eq!(network.now(), at(50));
 
     network.add_service(NodeId(1), Echo::default(), Duration::from_millis(10));
     client.send(
@@ -366,7 +378,7 @@ fn a_hosted_thread_exchanges_pings_with_a_service() {
     run_until_finished(&network, &[id]);
     let times = times.lock().unwrap().clone();
     // Each round trip takes two 1 ms hops, and the thread started at 0.
-    assert_eq!(times, (1..=20).map(|n| Time(2 * n)).collect::<Vec<_>>());
+    assert_eq!(times, (1..=20).map(|n| at(2 * n)).collect::<Vec<_>>());
     network.shutdown();
 }
 
@@ -489,7 +501,7 @@ fn a_thread_can_stop_itself() {
     network.run_for(Duration::from_millis(10));
     assert!(network.thread_finished(id));
     assert!(*closed.lock().unwrap());
-    assert_eq!(network.now(), Time(10));
+    assert_eq!(network.now(), at(10));
     network.shutdown();
 }
 

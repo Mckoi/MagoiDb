@@ -8,6 +8,7 @@ use super::support::{
 use crate::block_server::*;
 use crate::test_support::names::pending;
 use crate::test_support::{NoHost, TempDir, failing_syncs};
+use crate::wire::NO_GROUP;
 
 type Inline = BlockServer<NoHost>;
 
@@ -52,7 +53,13 @@ fn ready(s: &mut Inline, step: Relies, source: &TempDir) -> (NodeId, Message) {
         assert_eq!(write(s, id(1, 0, 0), b"held"), written(false));
     }
     match step {
-        Relies::NewBlock => (CLIENT, Message::NewBlock { block_id: 1 }),
+        Relies::NewBlock => (
+            CLIENT,
+            Message::NewBlock {
+                block_id: 1,
+                group: NO_GROUP,
+            },
+        ),
         Relies::Freeze => (LOOKUP, Message::Freeze { block_id: 1 }),
         Relies::Build => {
             let mut frozen = hand(s, LOOKUP, Message::Freeze { block_id: 1 });
@@ -141,7 +148,17 @@ fn a_directory_sync_that_fails_answers_nothing_deletes_nothing_and_stops_the_ser
         assert!(out.is_empty(), "{step:?}: {out:?}");
         assert!(s.open_path(1).exists(), "{step:?}");
         // The sync would succeed now, and is not trusted to: no other name is relied on.
-        assert!(hand(&mut s, CLIENT, Message::NewBlock { block_id: 2 }).is_empty());
+        assert!(
+            hand(
+                &mut s,
+                CLIENT,
+                Message::NewBlock {
+                    block_id: 2,
+                    group: NO_GROUP
+                }
+            )
+            .is_empty()
+        );
         assert!(s.begin_sync().is_err(), "{step:?}");
         drop(s);
 
@@ -165,7 +182,17 @@ fn a_directory_sync_that_fails_during_a_sync_fails_its_end() {
     hand(&mut s, CLIENT, write_message(id(1, 0, 0), b"x"));
     let job = s.begin_sync().unwrap().expect("an append to sync");
     failing_syncs::fail(dir.path());
-    assert!(hand(&mut s, CLIENT, Message::NewBlock { block_id: 2 }).is_empty());
+    assert!(
+        hand(
+            &mut s,
+            CLIENT,
+            Message::NewBlock {
+                block_id: 2,
+                group: NO_GROUP
+            }
+        )
+        .is_empty()
+    );
     failing_syncs::heal(dir.path());
     assert!(s.end_sync(job.run()).is_err());
 }

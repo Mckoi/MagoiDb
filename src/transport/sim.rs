@@ -239,6 +239,10 @@ struct Hosted {
     label: String,
 }
 
+/// The time at which every simulated network starts, 1 January 2026. It is a real date
+/// because the entries of a partition's log hold the time.
+pub(crate) const START: Time = Time(1_767_225_600_000);
+
 struct State {
     config: SimConfig,
     rng: Rng,
@@ -333,7 +337,7 @@ impl SimNetwork {
             state: Mutex::new(State {
                 rng: Rng::new(config.seed),
                 config,
-                now: Time(0),
+                now: START,
                 services: BTreeMap::new(),
                 inboxes: BTreeMap::new(),
                 closed: BTreeSet::new(),

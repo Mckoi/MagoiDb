@@ -6,6 +6,7 @@ use super::support::{
 use crate::block_server::open::{ENTRY_HEADER_LEN, HEADER_LEN};
 use crate::block_server::*;
 use crate::test_support::{Rng, TempDir, tiny_server_config as tiny};
+use crate::wire::NO_GROUP;
 
 #[test]
 fn writes_read_back() {
@@ -83,6 +84,7 @@ fn damaged_large_and_misdirected_writes_are_rejected() {
         alloc_id: id(1, 0, 0).as_u128(),
         checksum: allocation_checksum(id(1, 0, 0), b"abc") ^ 1,
         bytes: b"abc".to_vec(),
+        group: NO_GROUP,
     };
     assert_eq!(call(&mut s, corrupt), Some(rejected(RejectReason::Corrupt)));
 
@@ -91,6 +93,7 @@ fn damaged_large_and_misdirected_writes_are_rejected() {
         alloc_id: id(1, 0, 0).as_u128(),
         checksum: allocation_checksum(id(2, 0, 0), b"abc"),
         bytes: b"abc".to_vec(),
+        group: NO_GROUP,
     };
     assert_eq!(
         call(&mut s, wrong_block),

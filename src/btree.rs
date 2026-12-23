@@ -58,6 +58,7 @@ mod changed;
 mod cursor;
 mod edit;
 mod flush;
+mod links;
 mod locate;
 mod node;
 mod pressure;
@@ -843,6 +844,21 @@ impl<S: BlockStore> BTree<S> {
         Ok(keys.into_iter().map(RecordKey).collect())
     }
 
+    /// Calls `note` with every block that `new` uses and `old` does not, and its length in
+    /// bytes. These blocks are the *links* of `new` against `old`.
+    ///
+    /// They come in any order. A block may come more than once, and one that `old` uses in
+    /// another place may come too. Branches are read and leaves are not. What the two
+    /// versions share is left unread.
+    pub fn links_at(
+        &self,
+        old: Snapshot,
+        new: Snapshot,
+        note: impl FnMut(BlockKey, u64),
+    ) -> Result<(), BTreeError> {
+        links::links(&self.access, old.root, new.root, note)
+    }
+
     /// Checks the version `at` against every limit of the stored tree.
     pub fn verify_at(&self, at: Snapshot) -> Result<(), BTreeError> {
         verify::stored(&self.access, &self.config, at.root)
@@ -896,6 +912,12 @@ impl<S: BlockStore> BTree<S> {
         key: RecordKey,
     ) -> Result<Option<Cursor>, BTreeError> {
         Cursor::from(self, cursor::Source::Stored(at.root), key)
+    }
+
+    /// The tree's block store. Callers use it for what a particular store offers beyond
+    /// the [`BlockStore`] trait.
+    pub fn store(&self) -> &S {
+        self.access.store()
     }
 
     /// Gives back the store, dropping the working tree and any pending change. Every
@@ -1033,13 +1055,9 @@ fn out_of_bounds(key: RecordKey, offset: u64, length: u64, record_len: u64) -> B
     }
 }
 
-/// Hooks for the tests: the store, and dropping cached nodes.
+/// A hook for the tests: dropping cached nodes.
 #[cfg(test)]
 impl<S: BlockStore> BTree<S> {
-    pub(crate) fn store(&self) -> &S {
-        self.access.store()
-    }
-
     /// Drops every clean node from memory, so later edits read from the store.
     pub(crate) fn drop_clean_nodes(&mut self) {
         self.state = new_state();

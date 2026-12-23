@@ -5,6 +5,7 @@ use super::support::{CLIENT, LOOKUP, file_len, id, new_block, server, write_mess
 use crate::block_server::*;
 use crate::service::{SyncDone, SyncJob};
 use crate::test_support::{NoHost, TempDir, failing_syncs, synced, tiny_server_config as tiny};
+use crate::wire::NO_GROUP;
 
 /// Hands `message` from `from` to the server, with no sync after it, and returns its
 /// immediate and its held replies.
@@ -198,7 +199,14 @@ fn blocks_dropped_or_sealed_during_a_sync_are_passed_over() {
     assert!(!s.open_path(2).exists());
     // Block 3 is dropped and created again, with an allocation of its own.
     handle(&mut s, LOOKUP, Message::Drop { block_id: 3 });
-    handle(&mut s, CLIENT, Message::NewBlock { block_id: 3 });
+    handle(
+        &mut s,
+        CLIENT,
+        Message::NewBlock {
+            block_id: 3,
+            group: NO_GROUP,
+        },
+    );
     append(&mut s, id(3, 0, 9), b"new");
     let new_synced = synced::get(&s.open_path(3)).unwrap();
     assert!(new_synced < file_len(&s, 3));

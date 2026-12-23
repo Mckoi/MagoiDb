@@ -12,7 +12,9 @@ use crate::test_support::{
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{Crash, SimConfig, SimEndpoint};
-use crate::wire::{AllocId, Message, NodeId, allocation_checksum, decode_frame, encode_frame};
+use crate::wire::{
+    AllocId, Message, NO_GROUP, NodeId, allocation_checksum, decode_frame, encode_frame,
+};
 
 /// A client with no cache, its first write, and the servers holding its block.
 fn crash_setup(
@@ -328,7 +330,13 @@ fn a_read_of_sealed_data_is_answered_during_a_sync() {
         max_sync: long,
         ..SimConfig::default()
     };
-    let mut c = SimCluster::new("read_during_sync", sim, 3, aging(), sim_lookup_config());
+    let mut c = SimCluster::new(
+        "read_during_sync",
+        sim,
+        3,
+        tiny_server_config(),
+        aging(sim_lookup_config()),
+    );
     let mut store = c.client(ClientConfig {
         cache_budget: 0,
         request_timeout: Duration::from_secs(1),
@@ -353,6 +361,7 @@ fn a_read_of_sealed_data_is_answered_during_a_sync() {
             alloc_id: orphan_id.as_u128(),
             checksum: allocation_checksum(orphan_id, bytes),
             bytes: bytes.to_vec(),
+            group: NO_GROUP,
         },
     );
     let started = c.network.now();
@@ -373,6 +382,7 @@ fn a_read_of_sealed_data_is_answered_during_a_sync() {
             alloc_id: after_id.as_u128(),
             checksum: allocation_checksum(after_id, after),
             bytes: after.to_vec(),
+            group: NO_GROUP,
         },
     );
     let reader = c.endpoint();

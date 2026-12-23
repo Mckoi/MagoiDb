@@ -52,6 +52,11 @@ impl Codec {
     }
 }
 
+/// What a raw chunk holds beside the allocations' bytes: for each allocation its id and its
+/// length, and for the chunk the count.
+pub const PER_ALLOCATION: u64 = 12;
+pub const PER_CHUNK: u64 = 4;
+
 /// The raw bytes a chunk of these allocations takes.
 pub fn raw_len<'a>(allocations: impl IntoIterator<Item = &'a [u8]>) -> usize {
     allocations.into_iter().map(|b| 12 + b.len()).sum::<usize>() + 4
