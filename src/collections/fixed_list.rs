@@ -227,7 +227,7 @@ impl<T: FixedWidth> FixedList<T> {
         Ok((reader, n))
     }
 
-    /// The number of slots in the record as it is in `tx`: one walk.
+    /// The number of slots in the record as it is in `s`: one walk.
     fn len_in(&self, s: &impl Snapshot) -> Result<u64, Error> {
         self.slots(edit::len(s, self.key)?)
     }

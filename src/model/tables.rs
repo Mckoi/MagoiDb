@@ -43,10 +43,10 @@
 //! ```
 //!
 //! What it has: the values and the row codec
-//! ([`Type`], [`Value`]); the store, which keeps a table's rows in one record in row id
-//! order, and each large TEXT or BLOB value in a record of its own; schemas and the
-//! catalog; row ids leased into a cache that the clones of a [`Db`] share; the handle
-//! ([`Db`], [`Tx`], [`View`]), with each row's version, the log and the commit stamp;
+//! ([`Type`], [`Value`]); the store, which keeps a table's rows in chunks in row id
+//! order, each chunk a record, and each large TEXT or BLOB value in a record of its own;
+//! schemas and the catalog; row ids leased into a cache that the clones of a [`Db`]
+//! share; the handle ([`Db`], [`Tx`], [`View`]), with each row's version, the log and the commit stamp;
 //! indexes and unique keys, kept by the client ([`Index`]); and a merge function
 //! ([`Tables`]) that accepts a commit built on the head and, off it, replays its
 //! leases, creates, drops, alters and schema assertions, takes each table it wrote

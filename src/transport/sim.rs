@@ -6,8 +6,6 @@
 //! running ticks in time order, until a frame for that endpoint arrives or its timeout
 //! passes. The same seed gives the same run.
 //!
-//! # Hosted threads
-//!
 //! # Crashes
 //!
 //! A service started with [`add_restartable`](SimNetwork::add_restartable) can be
@@ -27,6 +25,8 @@
 //! crashes in the first step that delivers it a message the test picks and leaves
 //! one of its files with bytes not yet synced. A planned power loss cuts every file
 //! back to exactly its synced length, and undoes every name not yet durable.
+//!
+//! # Hosted threads
 //!
 //! The network can also host real threads, for code that blocks, such as a merge
 //! worker. Exactly one thread runs at a time: the one holding the *turn*. The test's

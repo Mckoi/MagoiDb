@@ -210,7 +210,8 @@ impl<E: Endpoint> BlockStore for ClusterBlockStore<E> {
         self.client.borrow_mut().read(key)
     }
 
-    /// Always fails: reclaiming space is not designed yet.
+    /// Always fails: a client never frees a block. Only the sweeper is to give space
+    /// back (`docs/reclaim-space-plan.md`).
     fn free(&mut self, _key: BlockKey) -> Result<(), BlockStoreError> {
         Err(BlockStoreError::Unsupported)
     }

@@ -7,45 +7,132 @@ paths:
   - "docs/sql-stop-plan.md"
 ---
 
-# Record B*-tree (`src/btree.rs`)
+# Record B*-tree (`src/btree.rs`, `docs/btree-plan.md`)
 
-Built on the block store. It stores variable-length records, each a run of bytes identified by a 128-bit `RecordKey`. The design and its reasoning are in `docs/btree-plan.md`. The section numbers below refer to it.
+`BTree` stores records in a block store. A record is a run of bytes of any length, named by a 128-bit `RecordKey`. Bytes can be inserted, replaced and removed anywhere in a record. Each flush makes a new version of the tree, and the older versions stay readable.
 
-Operations on `BTree<S: BlockStore>`, which owns its store:
+The rustdoc of `BTree` and `Cursor` describes each call. The comments in `src/btree/` describe how each part works. This file keeps the decisions, the rules that several files share, and the traps.
 
-- `write(key, offset, bytes)` inserts, `replace(key, offset, length, bytes)` removes and inserts, and `shift(key, offset, amount)` opens a hole (`amount > 0`) or removes the bytes that end at `offset` (`amount < 0`).
-- `read`, `record_len`, `total_len` and `next_key_after` (the next record key above a key, or the first with `None`, in one walk) see pending changes. The `_at(snapshot, ...)` forms read one flushed version straight from the store.
-- `cursor(key)` and `cursor_at(snapshot, key)` make a `Cursor`, for reads that go on from one another: it keeps the path to the last bottom-level entry it reached, so a scan reads each branch and leaf once and a move to a near offset climbs only as high as it must. `Cursor::read(tree, offset, buf)`, and `next_data` and `next_hole`, which find where stored bytes and holes begin as `SEEK_DATA` and `SEEK_HOLE` in Linux `lseek` do (`None` where it gives `ENXIO`; the end counts as a hole), reading branches only. `cursor_from(key)` and `cursor_from_at(snapshot, key)` make one on the first record at or after a key, or give `None`, in one walk, and `Cursor::next_record(tree)` moves it on to the next record in key order (false, and the cursor where it was, after the last), so a walk through many records reads each branch and leaf once too. A cursor borrows nothing: every call takes the tree, and a cursor on the working tree may outlive edits (see `cursor.rs` below).
-- `append(key, bytes)` adds at the record's end in one walk to the end, without the start, and reads no leaf: the bytes join the record's last entry only if it is a dirty leaf, and otherwise go beside it as new leaves marked *appended*, so the leaves already stored are left as they are, and the flush leaves them alone too. Only explicit appends use it; a `write` at the end still joins a short last leaf. `compact(key)` writes a record again as full leaves with the same bytes from its first *fragment* (a leaf that is not a whole number of full leaves, with a leaf straight after it), starting back at the last clean full leaf or long hole before it; holes of at least `small_hole_cutoff` stay holes (one in pieces in several bottom branches is entered again as one entry), shorter ones beside the rewrite become zeros, and a second compaction finds nothing to do (once flushed, for a record with no other pending edit). It is for records many small appends built up (`docs/append-plan.md`, sections 3, 4 and 8).
-- `into_store` gives the store back, dropping any pending change.
-- `set_stop(Some(flag))` gives the tree a `StopFlag` (`docs/sql-stop-plan.md`, sections 3 and 4) that any thread may set: every read and edit, a flush's reads among them, then fails `Stopped`; `stop_flag` and `check_stop`. A tree with no flag looks at nothing.
-- `flush` writes everything and returns a `Snapshot`. `discard` drops pending changes. `reopen(root)` drops them and continues from another root, and `Snapshot::at(root)` names a version by its root. `verify` and `verify_at` check the limits.
-- `clone_record(from, key)` makes a record the same as in another version by grafting that version's leaves and holes, reading and writing no leaf; `clone_record_as(from, source, key)` does it from a record under another key (an upload adopted, `docs/sql-server-plan.md`, section 10). `same_record_at(a, b, key)` tells whether a record is stored as the same leaves and holes in two versions (neighbouring holes count as one), reading branches only and skipping subtrees the versions share. Both serve the partition service's merge functions. For the merge of appends and compactions: `clone_suffix(from, key, offset)` grafts a record's entries from `offset` on after the record's end in the working tree (a hole that `offset` falls inside is cut; false, and nothing changed, if it falls inside a leaf), and `same_prefix_at(a, b, key, len)` compares only the first `len` bytes, reading no branch past them. `changed_records_at(a, b, range, most)` lists the first `most` keys of a key range whose records two versions store differently (`docs/chunked-rows-plan.md`, section 2), reading branches only; a hole cut into other pieces counts as different there.
+## Terms
 
-Requirements set by the user (plan items marked "decided"):
+- A *leaf* is a block of record bytes, with no header. A *branch* is a block of entries, one for each child. A *bottom branch* is one whose children are leaves.
+- An *entry* holds the child's block key, the number of record bytes under the child, and the highest record key under it.
+- A *hole* is an entry of a bottom branch that has a size and no block. It reads as zeros.
+- `MAX` is the most entries that a branch may have, and `MIN` is two thirds of it. The *caps* are the most bytes in a leaf, `MAX`, and the most entries in the root.
+- A *version* is a flushed tree, named by its root. A `Snapshot` is a root.
+- The *working tree* is the tree in memory with the pending changes. A node of it is *clean* if it is the same as a stored block, and *dirty* if not.
+- A *partial flush* writes some dirty nodes early to free memory. It makes no version.
+- A dirty branch is *settled* once a flush has decided its final contents, which are then within the limits.
+- A *splice* is one change at one position: some bytes removed, and something put in their place. Every edit is one or more splices.
+- To *graft* is to put another version's entries into the working tree, so that both point at the same blocks.
+- A *legal block* is a branch with `MIN` to `MAX` entries. In memory a dirty branch may have up to twice `MAX`.
+- A *merge* applies one transaction's changes to a newer version, on the partition's worker (`.claude/rules/model.md`).
+- A *cursor* reads a record from place to place. Its *path* is the branches from the root to the entry that it reached last.
+- The *stop flag* (`StopFlag`) tells work on a tree to stop. Any thread may set it, and the work then fails with `Stopped`.
+- An *appended leaf* is a leaf that `append` made and that is not yet written.
 
-- **Edits are lazy.** They change an in-memory *working tree* only. `flush` balances and writes. Under memory pressure a *partial flush* writes leaves (and legal branches) early, but only a full flush produces a valid stored tree.
-- **The tree never calls `free`.** Every flushed root stays readable, which is what makes snapshots work.
-- Holes are sparse: a hole is a bottom-level entry with a size and no block, marked by the top bit of the encoded size. So a tree stays below 2^63 bytes (`TooLarge`).
-- A record that shrinks to 0 bytes is gone. Offsets past the record's end are `OutOfBounds`.
-- Leaf, branch and root caps are configurable (`BTreeConfig`). Tests use tiny caps such as `BTreeConfig::new(8, 4)`.
+## Where the design is
 
-Stored structure: a leaf is a headerless block of 1 to `max_leaf_size` bytes. A branch block is `[level u8][0u8][count u16]` followed by 40-byte entries `[child ref u128][size u64][key u128]`, little-endian, where `key` is the highest record key under the child. A position is found by walking down and skipping children by size. A record's start and end take one more walk (§3), which goes down one way until the ways to the two ends part. Non-root branches hold `MIN = floor(2 * MAX / 3)` to `MAX` entries.
+All of these plans are built. The Implementation notes of each say where the code departs from it.
 
-Files in `src/btree/`:
+| Part | Plan in `docs/` |
+| --- | --- |
+| The structure, edits, flush, memory and failures | `btree-plan.md`, sections 2 to 8 |
+| `append`, `compact`, `clone_suffix`, `same_prefix_at` | `append-plan.md`, sections 3 to 5 and 8 |
+| `clone_record`, `same_record_at` | `partition-service-plan.md` |
+| The cursor, and finding both ends of a record in one walk | `client-api-plan.md`, step 5 |
+| `cursor_from`, `next_record`, `changed_records_at` | `chunked-rows-plan.md` |
+| Stopping from another thread | `sql-stop-plan.md`, sections 3 and 4 |
+| `clone_record_as`, which adopts an upload | `sql-server-plan.md`, section 10 |
+| Writing a whole flush in one call | `single-server-plan.md`, section 7.2 |
 
-- `node.rs`: `Entry`, `Child` (`Stored`, `Hole`, `Leaf`, `Branch`), in-memory `Leaf` and `Branch`, block encoding. A node with `stored: Some(key)` is clean (identical to that block). `None` means dirty. `Branch::mem` caches the memory of its in-memory subtree. `Branch::queued` marks a part the partial flush has made and not yet written; it is set only while the partial flush runs. `Leaf::appended` marks a leaf an append made, until it is written; the leaves built from one (a buffer cut past twice the cap, the flush's cut into full leaves, the partial flush's put-back) keep it.
-- `stop.rs`: `StopFlag` (an `Arc<AtomicU8>`, the first reason kept, never cleared; `reason` is the one look at it, inlined, since the SQL layer asks for every row) and `StopReason`. Test-only: `after(n)`, a flag set by its `n`th look, and `left`, so that a test stops a piece of work at each of its looks and counts them.
-- `access.rs`: `Access`, which holds the tree's flag and looks at it at each block read (`check_stop`; the tree looks too in `splice`, `bounds`, `read_in`, `record_len_at` and `next_key_in`, and a cursor when it is made and at each call, which may read no block); the only code that calls the store; it writes only through `write_many` and, for the flush, `write_linked`. `Ctx` bundles it with the config and a clock that stamps touched nodes.
-- `locate.rs`: the bounds and position walks, and `read_range`. They work on the working tree and on stored versions alike. The bounds walk (`record_bounds`) finds a record's start and end in one walk: at each level `record_split` gives the first entry whose highest key is at least the record's and the first above it, and the walk goes down both ways only below the branch where they differ. Read-only calls keep nothing they read, but an edit's bounds walk (`record_bounds_keeping`, the same walk) keeps the branches it reads, so repeating an edit reads nothing; an append's one walk to the end (`record_end_keeping`, which is also the end half of the edit's bounds walk) keeps them too, and carries down whether the byte before the end is the record's. Also `record_spans` (a record's bottom entries, for `compact`), `record_grafts` (a record's bottom entries, for `clone_record`), `suffix_grafts` (those from an offset, skipping by size the children wholly before it, for `clone_suffix`), and `same_record` and `same_prefix` (the lazy comparison behind `same_record_at`, and the same with a length limit).
-- `cursor.rs`: `Cursor`. Between calls it holds only what it read from the store, the stored branches on its path and the last stored leaf; a branch of the working tree in memory is found again from the root by the entry indices on the path, since a branch read from the store has only stored children. Finding its place is one bounds walk, keeping the way to the record's first byte as the path and the stored branches on the way to its end as spares (at most 8, found again by block), so a scan reaches the end without reading them again. A move climbs until a branch on the path covers the offset, moves along it and goes down; the branches it climbs out of are dropped. A cursor on the working tree notes the tree's `state`, a number from a global counter that the tree takes again in every call that may change the working tree (every edit, `append`, `flush`, `discard`, `reopen`); its first call after a change finds its place again, taking the stored branches it holds rather than reading them. A read fills the buffer across entries, and one that fails after some bytes returns them, the failure coming again at the next call. A move that reaches an entry not holding its offset, which only a stored branch with keys out of order could cause, fails `Corrupt` rather than going on.
-  `next_record` goes on along the path to the record's end, and finds where the next record ends along the path too, from the bottom up (`settle`), keeping as spares the branches it reads for that, which the walk then comes to. The cursor's key, start and length change only once every read has succeeded, so a failed move leaves it on its record. After a change to the working tree it finds its place by its key first, so it goes on to the first record above that key. `next_record_to(tree, last)` goes on to no record above `last`, for a handle that leaves out reserved keys.
-- `changed.rs`: `changed_records`, the walk behind `changed_records_at`. Each version is a queue of pieces, the subtrees not yet read and the leaves and holes in front of them. Equal fronts are dropped unread; else the taller subtree in front is read; else the lower key of the two is a record that differs, and what is left of it on both sides is dropped. A record that only one version has can leave the two out of step, which costs a few shared branches read.
-- `edit.rs`: `splice`, which every edit is made of. Its content is bytes, a hole, `Insert::Entries` (grafted leaves and holes, which always go beside the entries there), or `Insert::Append` (bytes that join only a dirty last leaf, and otherwise go beside as appended leaves). `Splice::joins_record` says whether the byte before the position is the record's, which decides the path the load and apply phases take. A load phase reads every node the edit will change, then an apply phase changes memory only and cannot fail. Also the in-memory splits (dirty branch ≤ `2 * MAX` entries, dirty root ≤ `max(2 * MAX, ROOT_MAX)`, dirty leaf ≤ `2 * max_leaf_size` bytes). A branch over its limit is spread evenly into pieces of `MIN` to `MAX` entries, so each piece can be written early.
-- `flush.rs`: leaf and hole tidying (which leaves alone the entries before an appended leaf: no short hole before it is filled, and it never merges into the leaf before it), *settling* (pooling runs of unsettled siblings, pulling in neighbours, carrying a node up when no legal split exists), root rules, and the write phase, one `write_linked` call (`docs/single-server-plan.md`, section 7.2): every dirty leaf (its bytes lent to the call and given back), then each level of dirty branches from the bottom up, each encoded by `node::encode_branch_linking` with a zero reference and a link for each child not yet stored, so that a store with its own `write_linked` (the cluster client) sends the whole flush at once and waits for one sync, and the default writes it a level at a time as before (a branch over no unstored child goes in the first round). A node is clean as soon as its own result is `Ok`, so a retried flush writes nothing twice. On a failed plan it restores pools as nodes and repairs the in-memory limits.
-- `pressure.rs`: memory accounting and the partial flush. It drops clean nodes, then writes dirty leaves, then writes dirty branches, least recently touched first. A branch is written whole as even blocks of `MIN` to `MAX` entries, pooled with untouched neighbours (read if need be) when it can't be split that way alone. The blocks of one partial flush go to the store together: every marked leaf's pieces in one `write_many`, and every branch part, made first as a queued branch, in another. A part not written stays in memory as a dirty, settled branch. A partial flush that can't reach its target isn't rerun until memory grows by a quarter of the budget.
-- `verify.rs`: the stored-tree and working-tree checkers, including key order across sibling branches.
-- `links.rs`: the walk behind `links_at`, which gives the blocks that one version uses and an older one does not. See `.claude/rules/reclaim.md`.
-- `tests.rs` and `tests/`: a model test against a `BTreeMap` of byte vectors (many small configs, tiny budgets, a cold-cache mode and a random failure-injection mode), targeted cases including the plan's worked example and flush examples, memory, failure-injection and block-accounting tests. `TestStore` counts calls, tracks live blocks and can fail after N calls; its `write_many` counts each block as one write, fails the Nth and every block after it, and passes the blocks before to the wrapped store's own `write_many`. Its `write_linked` forwards to the wrapped store's own when no failure is armed (counted in `forwarded()`, which `model_on_a_cluster` asserts was used, so that the cluster client's `write_linked` runs under the model test), and otherwise runs `write_in_rounds` through its own `write_many`, so the failure-injection tests fail the same blocks. The model test also clones random records and suffixes from earlier snapshots, appends and compacts, and checks at every flush that records nobody touched are `same_record_at` the last version, and that a record untouched but for appends, or until a suffix was grafted after it, keeps its first bytes (`same_prefix_at`), and after every compaction that another finds nothing to do. `assert_matches` and `assert_snapshot_matches`, which the model test and most targeted cases check with, also read every record through a cursor (forward and back in pieces, and whole) and check its `next_data` and `next_hole` against the record's bottom-level entries; and the model test keeps one cursor on each record through its whole run, checked after every step, so every kind of change must make a cursor find its place again, and one more that goes on by a record a step. Every such check also walks all the records through `next_record` (`assert_walks`), and the model test compares `changed_records_at` with `same_record_at` over its versions. `tests/changed.rs` has the oracle for it, read from the dumped versions, and counts what the walk reads. `tests/graft.rs` has the targeted `clone_record`, `same_record_at`, `clone_suffix` and `same_prefix_at` cases, with oracles read from the dumped versions; `tests/append.rs` the `append` and `compact` cases; `tests/stop.rs` the flag, a test for each place a tree looks at it, and a long edit stopped at each look, the tree sound after; `tests/cursor.rs` the cursor's (store reads counted for a scan, for each move, for the bounds walk and for a read beside an edit, finding its place again after edits and after a reopen under a cursor made on an empty tree, a read failing part way and failures at every read, missing records, holes from every offset with no leaf read). The test-only hooks on `BTree` (`store`, `drop_clean_nodes`, `take_peak_memory`, `leaves_at`, `appended_leaves`) are `#[cfg(test)]`.
+`links_at` serves the clean-up of old blocks (`.claude/rules/reclaim.md`).
 
-Where the code departs from the plan, the plan's "Implementation notes" section says so.
+## Decided with the user
+
+- **Edits are lazy.** They change only the working tree. `flush` balances the tree and writes it. A partial flush may write early, but only a full flush has to leave a valid stored tree.
+- Under memory pressure, leaves are written before branches.
+- **The tree never calls `free`.** Every flushed root stays readable, and snapshots depend on that.
+- A forward shift stores no zeros. It adds a hole.
+- A record that shrinks to 0 bytes is gone, so a missing record and an empty one are the same.
+- An offset past the record's end is an error, `OutOfBounds`.
+- A branch other than the root is at least two thirds full.
+- The caps are settings. A tree must always be opened with the caps it was built with.
+
+## Rules for the stored tree
+
+- A position is found by the sizes in the entries. A key only finds the record, because all the leaves of a record have the same key.
+- A leaf has no header, so only its parent tells that it is a leaf, and how long it is.
+- The top bit of an entry's size marks a hole. The whole tree must therefore stay below 2^63 bytes (`TooLarge`).
+- **A branch is written only when it is a legal block by itself, also in a partial flush.** A flush then never has to repair a block that is already stored.
+- Children are written before their parents, or in the same call. `flush` sends all its blocks in one `write_linked` call, so that the cluster client can wait for a single sync.
+- A node becomes clean as soon as its own write succeeds, even if another write of the call failed. A retried flush then writes nothing twice.
+
+## Rules for changing the code
+
+- **Only `access.rs` calls the block store.** It is also where the stop flag is looked at for each block read.
+- **An edit first reads, then changes.** `splice` loads every node that it will change, and only then changes memory, which cannot fail. A failed read therefore leaves the working tree as it was.
+- `Splice::joins_record` must be right. It says whether the byte before the position belongs to the record. If it is wrong, the load takes another path than the change does, and the change panics on a node that was not loaded.
+- **Every call that may change the working tree must set `state` to a new value**, even if it only loads or drops nodes. A cursor compares it to know whether its path still holds. Without the new value it would go on along a path that is no longer right.
+- A call that may read no block must look at the stop flag itself (`check_stop`), because the look at each block read would then never happen.
+- Keep `StopFlag::reason` cheap and inlined. The SQL layer calls it for every row.
+- `Branch::mem` caches the memory of what lies below. Refresh it after a change, also when a read fails half way.
+- Read-only walks keep nothing that they read. An edit's walks keep the branches, so that a second edit at the same place reads nothing.
+- A long write, append, compaction or graft is applied in pieces of a quarter of the memory budget. If one piece fails, those before it stay pending. `replace` is always one splice, so it is never half done.
+
+### Appends
+
+- **An append leaves the record's stored leaves as they are.** A merge can then tell that the start of a record is unchanged, and graft what was added, by reading branches alone.
+- The flush must leave them alone too. It does not merge an appended leaf into the leaf before it, and does not fill a short hole before it. Code that builds a leaf from an appended one must therefore keep the mark `Leaf::appended`, until the leaf is written.
+- Only `append` does this. A `write` at the record's end still joins a short last leaf.
+- Many small appends leave many short leaves. `compact` packs them, and a second `compact` after the flush finds nothing to do. The exception is a record with another pending edit.
+
+### Comparing versions
+
+`same_record_at`, `same_prefix_at`, `changed_records_at` and `links_at` compare how two versions are stored. They read branches only, and skip what the versions share.
+
+- **They may report a difference where there is none, and never the reverse.** A record that was written again with the same bytes has new leaves. A caller must be correct with either answer.
+- How a run of zeros is cut into holes makes no difference to `same_record_at` and `same_prefix_at`. To `changed_records_at` it does.
+- When two subtrees differ, read the taller one first. Otherwise a subtree that both versions share lower down would be missed.
+
+### The cursor
+
+- A cursor borrows nothing, so every call is given the tree. With another tree it gives wrong answers.
+- Between calls it keeps only what it read from the store, and finds the branches in memory again from the root. A cursor on the working tree may therefore outlive edits.
+- A failed read or move leaves the cursor on its record, and it can be used again.
+
+## Memory
+
+- The budget is a target and not a limit. A partial flush starts above the budget and stops at half of it. It cannot write the root, or a branch that has children in memory, so memory can stay above the target until the next flush.
+- If a partial flush cannot reach its target, it is not run again until memory has grown by a quarter of the budget. Otherwise each edit would scan the whole working tree for nothing.
+- A branch over its limit in memory is split evenly, into parts that are each a legal block. An uneven split leaves a part that is too large for one block and too small for two, and it could never be written early.
+- A block that was written early, and changed again before the flush, belongs to no version. It is not freed.
+
+## Tests
+
+They are in `src/btree/tests/`, and each file's first comment says what it covers. Use tiny caps, such as `BTreeConfig::new(8, 4)`, so that a few bytes make a deep tree.
+
+- **The model test** (`model.rs`) makes random calls on a tree and on a plain map, and compares them. It runs with many small caps, tiny budgets and a store that fails. One mode drops all clean nodes after each flush, so that edits read from the store. `model_on_a_cluster` runs it on simulated block servers. A new operation belongs in it.
+- `failure.rs` lets the store fail after N calls, for every N. Afterwards the tree must read as before, and a retry must succeed. A new kind of work that reads or writes belongs in it.
+- `stop.rs` has a test for each place that looks at the stop flag, which fails if the look is taken out.
+- `targeted.rs` has the plan's examples and the single cases. The other files each cover one feature.
+
+The helpers are in `support.rs`:
+
+- `TestStore` counts calls, logs reads, and can fail after N calls. With no failure set, it passes `write_linked` to the store it wraps, so that the cluster client's own version is tested.
+- `assert_matches` and `assert_snapshot_matches` check every record against the model, by plain reads, by a cursor and by a walk over all records. The model test and most targeted cases check with them.
+- `dump` reads a whole stored tree. The tests of the comparisons work out the right answer from it, without the code under test.
+
+`verify` and `verify_at` check every limit of the working tree and of a version. Only tests call them. In use, the tree does not check that it was opened with the right caps. A partition keeps its caps, and `partition::tree_config` makes the config from them.
+
+## Where things are
+
+- `btree.rs`: the public calls, `BTreeConfig` and the errors.
+- `node.rs`: nodes in memory, and the encoding of branches. `access.rs`: the calls of the block store.
+- `locate.rs`: walks that find positions, read bytes, collect a record's entries and compare a record. `cursor.rs`: the cursor.
+- `edit.rs`: splices, and splitting nodes in memory.
+- `flush.rs`: the full flush. `pressure.rs`: memory and the partial flush.
+- `changed.rs`: `changed_records_at`. `links.rs`: `links_at`.
+- `stop.rs`: the stop flag. `verify.rs`: the checkers.
+
+The partition service, the engine's transactions and views, and the merge functions of the models use the tree. `StopFlag` is part of the client's API too, through the engine.

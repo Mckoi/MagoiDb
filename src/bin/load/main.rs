@@ -7,7 +7,8 @@
 //! cargo run --release -- [scenario] [options]
 //!
 //! scenarios:
-//!   all              writes, reads, seals and commits, one after another (the default)
+//!   all              writes, reads, seals, commits and flushes, one after another (the
+//!                    default)
 //!   writes           N clients writing allocations of S bytes
 //!   reads            reads of a data set just written, alone and during writes
 //!   seals            writes while full blocks are sealed
@@ -50,8 +51,8 @@
 //!   --no-sync           turns syncing off in every service
 //!   --sync-thread       runs each service's syncs on a sync thread of its own
 //!                       (off by default, as in the library)
-//!   --sweep S           runs a sweeper that looks for new versions every S seconds, and
-//!                       says how far behind it was (commits; off by default)
+//!   --sweep S           runs a sweeper that looks for new versions every S seconds (off by
+//!                       default); commits says how far behind it was
 //!   --open-pool N       open blocks the lookup service hands out in turn (default 2)
 //!   --servers N         N block servers with N copies of each block, and N partition
 //!                       servers with N members for each partition (default 3; at 1,
@@ -125,7 +126,7 @@ Options:
   --no-sync             Disable fsync in all services
   --sync-thread         Run service syncs on a dedicated thread
   --sweep S             Run a sweeper, looking for new versions every S seconds
-                        (commits; default: no sweeper)
+                        (default: no sweeper); commits reports how far behind it was
   --servers N           Server count and replication factor (default: 3)
   --open-pool N         Open blocks rotated by lookup service (default: 2)
   -h, --help            Show this help"

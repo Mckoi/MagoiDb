@@ -11,9 +11,13 @@
 //!
 //! Beside that interface it has the record-level merge of a list of [`Change`]s
 //! ([`Merge::check`] and [`Merge::apply`]) and its write set's encoding, and [`Stop`],
-//! which turns what model code returns into a merge function's answer. The models in
-//! the library are [`named`], the reference model, and [`tables`], tables of typed rows
-//! with indexes, merged row by row (`docs/table-model-plan.md`).
+//! which turns what model code returns into a merge function's answer. It has the
+//! operation log, a record of what a transaction did ([`Log`]), and the replay of it on
+//! the head ([`replay`]). For a model that runs a commit loop it has the waits between
+//! attempts ([`Backoff`]) and the test of whether to try again
+//! ([`worth_another_attempt`]). The models in the library are [`named`], the reference
+//! model, and [`tables`], tables of typed rows with indexes, merged row by row
+//! (`docs/table-model-plan.md`).
 
 mod log;
 mod merge;

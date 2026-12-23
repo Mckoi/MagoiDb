@@ -147,8 +147,8 @@ const SUBQUERY_DEPTH_COST: usize = 2;
 /// than its tallest element.
 ///
 /// The value comes from measuring a debug build; see `MAX_EXPR_DEPTH` for
-/// what the deepest inputs need now. The planner's own frames were not
-/// measured.
+/// what the deepest inputs need now. The SQL layer tests its own walks of
+/// the tallest trees, in `src/sql/tests/depth.rs`.
 ///
 /// It was 256 until the stack those traits need per level had grown, as
 /// variants were added to `ExprKind`, to more than half of 1 MiB for the

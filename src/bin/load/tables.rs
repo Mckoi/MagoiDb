@@ -150,11 +150,6 @@ fn run_size(options: &Options, n: u64, ops: usize, limit: Duration, budget: usiz
         ..options.local_config()
     };
     config.settings.tree_memory_budget = budget;
-    config.block_server.sync_writes = options.sync;
-    config.block_server.read_workers = options.read_workers;
-    config.block_server.scrub_rate = options.scrub_rate;
-    config.partition_server.sync_log = options.sync;
-    config.lookup.sync_journal = options.sync;
     let result = (|| {
         let engine = Engine::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
         engine

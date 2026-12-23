@@ -7,15 +7,88 @@ paths:
 
 # Collections (`src/collections.rs`, `docs/collections-plan.md`)
 
-All of the plan's build steps exist, tidy-up included. The plan's "Implementation notes" list where the code departs from it or fills in what it leaves open, and each step's report. The client guide's `docs/client/collections.md` describes the library for its users.
+This library stores lists, sets, maps, queues and counters, each in one record of a partition. Applications use it on a transaction or a view. The models use it too: the catalog of `named`, and the indexes, catalogs and counters of `tables`, are collections.
 
-The library is a client of the database: it uses the public calls of `magoidb::engine` and nothing below them (nothing `pub(crate)`), and its tests alone use `test_support`. Every read takes `S: Snapshot` (a `Tx`, a `View`, or the model library's `At` or `Merge`) and every edit `&mut impl Edit` (a `Tx`, a model's handle or a `Merge`; `docs/data-model-plan.md` section 15); `Reader` and the iterators (`Entries`, `FixedIter`, `StringEntries`) are generic over the snapshot's block store (`S::Store`, named `B: BlockStore`), and the tests' `Model::check` bounds are `Snapshot<Store = Store<Sim>>`. Descriptors hold a key (and a collation or entry limit) and are `Copy` by hand over `PhantomData<fn() -> T>`, so no `T: Copy` bound.
+The rustdoc describes each class, its stored form and what each call costs. `docs/client/collections.md` describes the library for its users. This file keeps the decisions, the rules for changing the library, and the traps.
 
-- `error.rs`: `Error` (`Engine`, `Malformed { key, why }`, `EntryTooLong`, `ReservedByte`, `OutOfRange`, `NotAnEntry`, `Overflow`), `From<engine::Error>` and `From<io::Error>` through it.
-- `codec.rs`: `FixedWidth` and its impls (unsigned big-endian, signed with the sign bit flipped, `[u8; N]`, `RecordKey`, `(A, B)`); `SevenBitKey` (`BITS`, `WIDTH = ceil(BITS / 7)`, impls for `u32`, `u64`, `u128`, `RecordKey`) with `encode_key` and `decode_key` (`None` for too few bytes, a byte of `0x80` or more, or more bits than the type); `Reader`, the one way the library reads (a `Record` opened through the snapshot, which refuses a read past the length it opened with); `edit`, the calls through which every edit and the length an edit reads go, each over `impl Edit` (`len` over `impl Snapshot`, `insert`, `delete`, `append`, `overwrite` as `Edit::overwrite`, one edit and no open, `put`); and, under `cfg(test)`, `counter`, a thread-local count of opens, reads, bytes read and edits that `Reader` and `edit` add to, which the cost tests and the batch test take.
-- `fixed_list.rs`: `FixedList<T>`, `Search` (`Found`, `Missing`, `index`), `FixedIter` (forward in pieces of up to `PIECE` = 4,096 bytes, or backward for `range_rev`, each piece the one that ends where the last began; fused after an error). `bound` is the one binary search over `lo..hi` (lower or upper), which reads the range left once it is `PIECE` bytes or less and returns how the slot at the answer compared, kept from the comparison that last moved the top, so `Found` needs no further read. `open` checks the length is a whole number of slots (`Malformed`). `pub(super)` helpers take encoded slots (`insert_slot`, `overwrite_slot` from an offset within the slot, `delete_slot`, `read_slot`), so the wrappers make one search and one edit. `range` past the length is `OutOfRange`; one that starts past its end is empty; `range_rev` refuses as `range` does and gives its elements last to first (the SQL layer's `DESC` through an index). `remove_at` returns the element. `W`, the width as a constant, asserts at compile time that it is not 0, and `encode` (every edit's bytes) reads it too, so a width-0 type fails to compile in any call but `at` and `key`.
-- `sorted.rs`: `SortedList` (insert at an upper bound, remove the first equal), `SortedSet`, `SortedMap<K, V>` over `FixedList<(K, V)>`, whose `find` takes the value from the comparator's `Equal` slot (copied through its bytes, since `V` need not be `Clone`), overwrites only the value of a key that is there, and whose `range` makes two searches on one reader.
-- `queue.rs`: `Queue` (`pop` reads and deletes slot 0), `AppendLog` (`append` is `Edit::append` and reads nothing; no `compact`), `Sequence` (8 bytes big-endian, `next` is `Edit::put`; `Overflow` at `u64::MAX`; any length but 0 or 8 is `Malformed`).
-- `delimited.rs`: `DelimitedList` (`DEFAULT_MAX_ENTRY_LEN` 1,024, `max_entry_len` builder, `entry_limit` getter), `EntrySearch`, `Entries`. `bound` is the plan's section 7 search: the last byte read first (`Malformed` if not `0xFF`), and each turn `entry_around` scans back from `mid` to the last `0xFF` above `lo` and forward to the first `0xFF` at or after `mid`, in `SCAN` = 256-byte pieces, building the entry from the pieces it read. `check_start` (offset 0, or the byte before it `0xFF`, else `NotAnEntry`; at the length, `Malformed` if the last byte is not `0xFF`) guards every call by offset. `get_at` gives `None` at the length. `iter_by` searches and then iterates from the same reader, for the wrappers' `iter_from`. `pub(super)` `check_entry`, `insert_entry`, `delete_entry` let the wrappers edit at a searched offset without reading again.
-- `strings.rs`: `Collation` (blanket over `Fn(&str, &str) -> Ordering`), `Bytewise`, `AsciiCaseInsensitive`, the two collated classes (sharing `collated_common!`), `StringStringMap` (`key 0xFE value`) and `FixedKeyStringMap<K: SevenBitKey>` (sharing `map_common!`: `insert` checks the entry, then replaces a found one by a delete and an insert, returning the old value), and `StringEntries<'a, T, B>`, the four classes' iterator, an `Entries` and a decoding `fn`.
-- Tests (`collections/tests.rs` and `tests/`) run on a `SimCluster` with `test_support::client_caps` (16-byte leaves, branches of 4), through `test_support::{client_cluster, client_settings, client_partition}`, which the client API's tests share under shorter names. `support.rs` has `setup`, `all`, `err`, `probes`, the `Model` trait (`step` over `&mut impl Edit`) and `run` (transactions of random steps, checked after each and through a view of each new head, on `named::begin` in a `named` partition and a bare `Tx` in a `PLAIN` one), and a test-only `PartialEq for Error` by its `Debug`. Topics: `shapes` (the plan's section 10 example on the reference model's handle, compiled for any connector), `codec`, `fixed` (including the iterators' pieces, `range_rev` against `range` reversed in the model test and its pieces across a piece's edge, and what each edit by index opens and reads), `sorted`, `queue` (including what `pop` and `append` read), `delimited` (including the search against a linear scan of random records, and what each call by offset reads), `strings` (including the 7-bit keys and the string classes' cost test), `merge` (a `CollatedStringSet` and a `SortedMap` built and replayed on trees in a `MemoryBlockStore` through `model::Merge`, each version read through its `At`), `together` (several collections in one transaction, the composed index against a model, a batch that prints its time and counts, then times read-only calls and opens alone on the stored collections, two clients in a `named` partition, a closure run twice by the tests' commit loop (`test_support::transact`), a view at an old head).
+## Terms
+
+- A *collection* is one record, read as a sequence of elements through one of the classes.
+- A *descriptor* is the value that names a collection. It holds the record's key and, for some classes, a collation or an entry limit. It holds no data and no transaction.
+- In a *fixed-width* collection, every element takes the same number of bytes, and is called a *slot*. In a *delimited* collection, an element is called an *entry*. It may have any length, and one byte of `0xFF` ends it.
+- The *core* classes are `FixedList` and `DelimitedList`. Every other class but `Sequence` is a *wrapper*, which holds a core and adds an order or an entry format.
+- A *collation* is a comparison of two strings.
+- `Snapshot` and `Edit` are the traits for what can be read and what can be edited. A transaction is both, and a view is only a `Snapshot`. `.claude/rules/engine.md` describes them.
+- `named` is the reference model (`.claude/rules/model.md`). A `PLAIN` partition is one for tests, which takes only commits built on the last one.
+- An *explicit append* is one that a model may merge with other clients' appends (`.claude/rules/engine.md`).
+
+## Where the design is
+
+The plan `docs/collections-plan.md` is built. Its Implementation notes say where the code departs from it.
+
+| Part | Section |
+| --- | --- |
+| What was decided, and how a call reads and edits | 2 and 4 |
+| The fixed-width classes | 5 and 6 |
+| The delimited classes, and the proof of their search | 7 and 8 |
+| An index of strings made of two collections | 10 |
+| What the library does not do | 12 |
+
+`docs/data-model-plan.md`, section 15, made the calls work in a merge function too.
+
+## Decided with the user
+
+- **No call takes time that grows with the length of the collection.** Iterators are the exception, and cost what they return. For this reason `AppendLog` has no `compact`. A caller that wants it calls `Edit::compact` on the record's key.
+- **The library knows nothing about other transactions.** Whether two edits of one collection merge or conflict is up to the partition's type.
+- Several collections can be used at once in one transaction. A descriptor therefore borrows nothing, and every call is given the transaction or the view.
+- The caller chooses every record key. The library never makes one.
+- **A record holds its elements and nothing else.** It has no header, so nothing stored says which class, element type, collation or limit it was made with.
+- A list keeps duplicates, and a set refuses them. In a set of strings, a duplicate is a string that the collation calls equal.
+- Strings have no count and no access by position. A caller that needs these keeps the strings in a map, with a number as the key. Beside it, a list holds those numbers in the order of the strings.
+- The entry limit is checked only when an entry is put in. It is not stored and can change at any time, because a search gives the right answer without it. A search does read whole entries, so its cost has a limit only if every insert kept one.
+- `FixedList::push` is an ordinary insert, and `AppendLog::append` is an explicit append. In a `named` partition, a `push` conflicts with another client's edit of the list, and two appends merge.
+
+## Rules for changing the library
+
+- **Use only the public calls of `magoidb::engine`.** The library is a client of the database, so it uses nothing that is `pub(crate)` and nothing below `engine`. The tests are the exception.
+- **Take `&impl Snapshot` to read and `&mut impl Edit` to edit.** A read then works on a transaction, on a model's handle, on a view and in a merge function. An edit works on all of these but a view. The iterators name the snapshot's block store in their type for the same reason.
+- **Read through `codec::Reader`, and edit through `codec::edit`.** The length that an edit needs first comes from `edit::len`. In tests these count what each call opens, reads and edits. A call that goes past them is missing from the tests of cost.
+- Check a length before reading, so that a damaged record gives `Malformed` and not an unexpected end of file. `Reader` refuses to read past the length that it opened with.
+- **Give a comparator only to calls that read.** It can then borrow the same transaction and read other records. To insert in an order of the caller's own takes two calls, `search_by` and then `insert_at`.
+- Make every check before the first edit. A map of strings replaces a value by a delete and an insert, and a refusal between the two would lose the key.
+- A delimited call that is given an offset must pass it to `check_start`, which refuses one inside an entry.
+- A call on fixed-width elements must use `FixedList::W` or `encode`. Both make an element type of width 0 fail to compile. A call without them would accept such a type and store nothing.
+- Search once in each call. `SortedMap::range` is the exception, since it has two ends to find. `bound` also returns how the element at the answer compared, so no wrapper reads it again. The helpers marked `pub(super)` edit at a place that was already searched for.
+- Do not put a derived `Clone` or `Copy` on a descriptor with an element type. It would require the element type to have them too.
+- The library's own element types are stored so that the order of the bytes is the order of the values. A caller's type need not be, because a search compares decoded values.
+- **No byte inside a delimited entry may be `0xFF`.** UTF-8 never holds `0xFF` or `0xFE`, so strings need no escaping. `StringStringMap` puts `0xFE` between a key and its value. The number that is the key in a `FixedKeyStringMap` could hold `0xFF`, so it is stored with seven bits in each byte.
+
+## Traps
+
+- **A record opened as the wrong class, element type or collation gives wrong answers, often without an error.** Only a length or an entry that cannot be right is `Malformed`.
+- Nothing checks the order of the elements. A comparator that disagrees with it, or an insert at the wrong place, makes later searches wrong.
+- An empty collection is a missing record. Nothing tells it from one that was never made.
+- An index or an offset is good only until the next edit of the collection.
+- `SortedList`, `SortedSet` and `SortedMap` use the order of the element type. A list in any other order must be a `FixedList`, because their searches would give wrong answers on it.
+- `AppendLog::append` reads nothing, so it does not notice a damaged record. The next read does.
+- `DEFAULT_MAX_ENTRY_LEN` is also the longest row of a table (`tables::MAX_ROW`). A change to it changes the table model.
+- `FixedList::range_rev` is there for the SQL layer, which reads an index from last to first for `DESC`. No other class reads backwards.
+
+## Tests
+
+They are in `src/collections/tests/`, and each file's first comment says what it covers. Most run on a simulated cluster with very small leaves and branches, so that a collection of a few elements already spans several of them.
+
+- **Every class has a model test.** It makes random calls and compares the collection with one of the standard library after each call, and again after the commit. `support::run` does this for a type that implements `support::Model`, and most model tests call it once on a `named` partition and once on a `PLAIN` one. The test of `FixedList` has a loop of its own.
+- **Every class but `Sequence` has tests of what its calls cost.** These take the counts from `codec::counter`. The counts cover the library's own calls and not the blocks that the tree reads.
+- `merge.rs` runs collections through `model::Merge`, as a merge function would, on trees built by hand. `together.rs` runs several in one transaction, and two clients on one partition. Its batch test prints how long the calls took.
+- `shapes.rs` compiles the index of strings for any connector. It guards the signatures: the comparator must be able to borrow the transaction that is searched.
+
+## Where things are
+
+- `codec.rs`: how elements and 7-bit keys are stored, the reader, the edits and the counter.
+- `fixed_list.rs`: `FixedList` and its search and iterator.
+- `sorted.rs`: `SortedList`, `SortedSet` and `SortedMap`.
+- `queue.rs`: `Queue`, `AppendLog` and `Sequence`.
+- `delimited.rs`: `DelimitedList` and its search and iterator.
+- `strings.rs`: collations, and the four classes of strings.
+- `error.rs`: the error type.

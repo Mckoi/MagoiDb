@@ -1,4 +1,4 @@
-//! Exercises the crate through its public API only, as the planner will.
+//! Exercises the crate through its public API only, as the SQL layer uses it.
 
 use sqlparse::ast::{
     AlterAction, ColumnConstraint, ColumnConstraintKind, ColumnDef, CompoundOp, Expr, ExprKind,

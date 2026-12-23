@@ -184,11 +184,23 @@ impl Options {
         Ok(options)
     }
 
-    /// The config of a system made with `Engine::local` in the shape `--servers` names:
-    /// `LocalConfig::single()` for one server of each kind, and otherwise the default
-    /// with that many servers, copies and members; with `--open-pool`'s pool.
+    /// The config of a system made with `Engine::local`, with every option that changes a
+    /// setting of the services. `--servers` names its shape: `LocalConfig::single()` for
+    /// one server of each kind, and otherwise the default with that many servers, copies
+    /// and members. It has a sweeper only with `--sweep`, although the library's default
+    /// has one, so that the tool's two kinds of system are alike.
     pub(crate) fn local_config(&self) -> LocalConfig {
         let mut config = self.shaped_config();
+        config.block_server.sync_writes = self.sync;
+        config.block_server.read_workers = self.read_workers;
+        config.block_server.scrub_rate = self.scrub_rate;
+        config.partition_server.sync_log = self.sync;
+        config.lookup.sync_journal = self.sync;
+        config.sync_thread = self.sync_thread;
+        config.reclaim.enabled = self.sweep.is_some();
+        if let Some(every) = self.sweep {
+            config.reclaim.look_every = every;
+        }
         if let Some(n) = self.open_pool {
             config.lookup.open_pool_size = n;
         }
@@ -214,10 +226,7 @@ impl Options {
 
     /// The lookup service's settings for the tool's own cluster, in the same shape.
     pub(crate) fn lookup_config(&self) -> LookupConfig {
-        LookupConfig {
-            sync_journal: self.sync,
-            ..self.local_config().lookup
-        }
+        self.local_config().lookup
     }
 
     pub(crate) fn seconds(&self, default: f64) -> Duration {

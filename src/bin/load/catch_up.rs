@@ -72,11 +72,6 @@ fn run(options: &Options, dir: &std::path::Path, n: u64, entries: u64, cache: us
     // One idle client set, so that a run's views share one block client, and a view held
     // open while the run starts makes the run's client a new one.
     config.settings.max_idle_sets = 1;
-    config.block_server.sync_writes = options.sync;
-    config.block_server.read_workers = options.read_workers;
-    config.block_server.scrub_rate = options.scrub_rate;
-    config.partition_server.sync_log = options.sync;
-    config.lookup.sync_journal = options.sync;
     let engine = Engine::local(dir, config).map_err(|e| format!("starting: {e}"))?;
     engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)

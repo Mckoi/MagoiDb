@@ -13,18 +13,160 @@ paths:
 
 # Partition service (`src/partition.rs`, `docs/partition-service-plan.md`)
 
-The third service. For each named database, a *partition*, it keeps a commit log of B-tree roots and decides which new roots may be added, so several clients can change one database. All of the plan's build steps exist; its "Implementation notes" list where the code departs from it. Section numbers below refer to that plan.
+The partition service lets several clients change one database. For each database it keeps a log of B-tree roots, and it decides which new roots may be added to that log. It is built on the block services.
 
-Decided with the user: a partition (name, *type*, caps) is the unit inside which commits are checked; one primary per partition, which every committing client talks to; the log is replicated to the other members (fixed at creation) and committed on a majority; the lookup service names the primary for each *epoch*, with Raft's log rules (§9) and a no-op entry at the start of each epoch; the type's *merge function* runs on every commit, on the primary, on its own worker thread, and answers accept, merge or reject; it compares the base, the head and the proposal, and may read the entries between them (the user's exception of 22 November 2026, `docs/schema-change-plan.md` section 9: `Evaluate` carries the root of each entry after the base and before the head, a no-op entry left out, up to `max_between`, 4,096 by default, and past it none, `Proposal::between` being `None`; only `tables`' catch-up reads them); a client blocks on its commit; a base is limited by age (`max_base_age`), not by count; the top 65,536 record keys were system keys, and `WRITE_SET` (`u128::MAX`) held what a commit changed; both are the model library's now (`docs/data-model-plan.md`).
+These terms are used below:
 
-- `partition.rs`: `PartitionServer<H: WorkerHost>`, a `Service` holding each partition's log and role, the commit queue and the checks on a `Commit` (`docs/commit-log-plan.md`, section 5): `NotPrimary`/`NotReady`, the client's last final rejection again (`Primary::rejection_of`, only while nothing later of it has been answered or queued), already waiting (queued, evaluated, appended, or being searched for), then, on a base that is an entry of the log (read from the old file if it has moved out; unreadable, `Unavailable`), the search of the log from the base to the head for an entry of its client with its seq (`Committed`) or a later one (`Superseded`), within the primary's `search_budget`, `SEARCH_PIECE` entries a tick for all searches together (a million; 16 in tests), the rest in `tick` (`drive_searches`, each waiting search an equal share, to the head as it then is), the commit waiting meanwhile, `max_queue` such commits at most (one more whose search would wait is `Busy`); then (`after_search`) `Superseded` for a commit below one of its client this primary has answered or queued, `UnknownBase`, `WrongGroup`, `BaseTooOld`, `Busy`. The search rests on a commit being sent again on its first base, as `PartitionClient` does. One commit is evaluated at a time, each after the one before is committed. Log appends are synced by the server's syncs (`begin_sync` names every log written to since the last sync began, through its second handle; `end_sync` moves each log's synced length up to what was noted), so replies that depend on them, `Append`s to replicas included, wait for the sync that covers them. `tick` also moves entries out (`move_entries`): a log holding `2 * log_tail` entries in memory moves those up to the lower of what it knows is committed (a primary its own commit point alone, which starts at the log's start until its no-op entry is committed; a replica `Partition::committed`, from an `Append`'s, or from its commit point as primary before it stepped down, and its start after a restart) and all but the last `log_tail`, and tries a failed move again after `retry_interval`. `begin_sync` and `end_sync` fail while any log is failed (`Log::failed`, `failed_log`), so a failed sync of a log in a move, a move that failed after its rename, or a new log whose name could not be made durable, stops the server at the next sync point even with nothing left to sync. `open` syncs the directory before it deletes or renames anything, and `finish_creation` again after its rename (`docs/directory-sync-plan.md`). Also `PartitionServerConfig` (`log_tail`, `LOG_TAIL`, 8,192; 4 in `sim_partition_config`, so that every simulated cluster's tests cross moves), `tree_config(caps)` and `caps_of(config)`; for tests `log_start`, `clients_remembered` and `fail_log`.
-- The line (`.claude/rules/reclaim.md`): the lookup service sends a primary `MoveLine`. The primary adds a no-op entry with the new line before it evaluates the next queued commit, so no commit is being evaluated when the entry is added (`Current::Line`). It answers `LineMoved` once a committed entry holds the line, and does not answer until then. `GetEntries` gives a batch of committed entries (`PartitionClient::entries`).
-- `partition/log.rs`: a member's log (`docs/commit-log-plan.md`): the file `<id>.log` (`Meta` or `Moved` first and only first, then `Promise`, `Vote`, `Entry` and `Truncate` records in the lookup journal's framing), replayed at startup and cut at the first bad record, and `<id>.old`, entries 1 to the log's *start* (`Start`: the last entry moved out, its index, epoch, root, time, line and cut, which `Moved` holds with the meta, the promise and the vote, and which stands for that entry wherever the next is checked against it), 69 bytes each (the entry and a CRC-32C), entry `n` at `(n - 1) * 69`, only added to. `next_entry(epoch, now)` gives the next entry as a no-op that repeats the last one's root, line and cut. Every entry a primary adds is made from it. `index_at(time, upto)` finds the last entry added at a time or before. A member votes at most once in each epoch. The log is created under a temporary name and renamed, and its directory synced (a failure marks the new log failed, as in a move, so the server stops before it answers from it), so a log whose first record is not whole is damaged, and the server refuses to start; so does an old file missing, holding fewer entries than the start, or reaching past the log's last entry (entries past the start within the log are left from a move that did not finish). Memory holds the entries after the start. `len`, `last_epoch` and `last` count the start; `entry`, `root_at` and `epoch_at` are in memory (the start included); `read_entries`, `read_entry`, `read_root` and `read_epoch` read moved entries from the old file, failing if one is damaged. `replace_from` refuses a length before the start. `move_out(upto)` (`move_until`, stopped after a `MoveStep`, for tests): sync the log; write the entries at their places in the old file, cut it after them and sync it, with the directory on the log's first move (whether this try created the file or one cut short did); write the new log (`Moved`, then the entries that stay) as `<id>.tmp`, synced; rename it over the log and sync the directory (`sync_dir_of`, over `service::names::sync_dir`, whatever `sync_log` says; Unix only); then a new `FileSync`, so a sync in flight on the old file ends untouched. Every sync is made with `sync_log` off too; a failure before the rename changes nothing, one after it, or of the directory's sync on the first move, marks the log failed (`FileSync::fail`). `Log::open` and `read_file` share one replay; `read_file` (`partition::read_log_file`) reads a log as a member would, without changing it, with the bytes the replay used, `check_old_file` reads every old entry a piece at a time and checks the last is the start, `copy_old_file` copies the old entries up to the start, `write_file` (`write_log_file`) writes a log whole, and `new_file` (`new_log_file`) gives a new log's bytes, its `Meta` record alone, all for a reshape; `log_file_name`, and for tests `read_log` (every entry, moved ones included), `append_to_log`, `cut_log`, `move_log` and `old_path`.
-- `partition/replicate.rs`: `Primary` (a primary's in-memory state: no table of commit ids; `clients`, each client's latest seq answered or queued and its last final rejection (boxed), made only when a commit of it is queued or rejected for good, and when it was last heard from, forgotten once not heard from in `max_base_age`, swept every `max_base_age` but for a client with a commit waiting, the table shrunk once a quarter full; `Changes`, the time each entry with a new root was committed, one for each span of `max_base_age / 1000`, the last of a span with its time, so a base's age comes out up to a span too young, the last of those older than `max_base_age` kept; `searches`; and `search`, the search of the log), `Promise` and `Appoint` at a member, taking over (the no-op entry, the worker, its commit point at the log's start, the entries in memory walked, and bases before the start out of date from then), `Append` on both sides (with the primary's commit point: a replica notes the lower of it and the entries it now matches, in `Partition::committed`; it checks the entry before `from` at the start or after it, the start standing for its entry, and leaves out entries at or before the start), catching a replica up in pieces of `append_batch`, read from the old file where they have moved out (a replica that needs an unreadable one stays behind), stepping down on a later promise, and the commit point (a majority, and an entry of the current epoch). A base with the head's root has no age. A server is primary only in an epoch it promised in this run.
-- `partition/worker.rs`: the worker loop (`WorkerHost` and `LocalHost` are in `host.rs`, and `partition` re-exports them): its own `ClusterBlockStore` and `BTree`, `Evaluate` in, `Verdict` out, a merged tree flushed before it answers. It is told its partition's group when it starts, and calls `begin_work` with it before each job. A worker that has not answered in twice `evaluate_timeout` is replaced and the commit rejected `Unavailable`.
-- `partition/replicate.rs` also has `roots_between(log, base, head, limit)`, which `evaluate_message` calls at the first send and at each resend, reading moved entries `limit + 1` at a time (a commit whose roots cannot be read is answered `Unavailable`); `PartitionServerConfig::validate` refuses a `max_between` whose `Evaluate` would not fit in a frame (17 bytes a root), and a `log_tail` of 0. A `GetEntry` whose entry cannot be read from the old file is answered `Rejected { Io }`, which the client takes as `Unavailable`.
-- `partition/merge.rs`: `MergeFunction`, `Proposal` (`base`, `head`, `proposal`, `between`; not `Copy`), `Decision`, `HeadOnly` (accept only on the head, else `Stale`), and the `Registry` from type to function, which `new()` makes empty (an unknown type gets `HeadOnly`); `model::registry()` gives one with the reference model, and `model::register::<M>` adds a model. The layer knows no key and no other type. The record-level merge (the `records` rules, `Change`, the write set's encoding, `SYSTEM_KEYS`, `WRITE_SET`) moved to the model library in `docs/data-model-plan.md` build step 3: see `src/model.rs`, `src/model/merge.rs` (`Merge::check`, `check_one`, `apply`, and the `DB_BREAK_APPEND_HEAD_CHECK` switch), `src/model/write_set.rs` and `src/model/named.rs`. A write set is a sorted list of 25-byte entries `[key u128][kind u8][value u64]`: `Replaced`, `Appended { from }` (the base length) or `Compacted { upto }`. A record the head did not change (`same_record_at`) is cloned whole; an appended one the head changed merges when the head and the proposal both kept the base's first `from` bytes (`same_prefix_at`), by grafting the proposal's suffix after the head's (`clone_suffix`), so appends land in commit order; a compacted one takes the proposal's record and grafts the head's suffix after it; anything else is a conflict. After a graft the write set is written again, each grafted append's `from` set to where its bytes landed (`docs/append-plan.md`, sections 6 to 8). Its tests: `HeadOnly` and the empty registry in `partition/merge/tests.rs`; the record-level cases in `model/tests/records.rs`.
-- `partition/client.rs`: `PartitionClient<E>`: `create`, `open`, `head`, `entry`, `version_at` (`GetVersion`), `commit` and `resume`. `commit` takes a `block_store::Written`, the block client's report of the group it wrote for and the oldest block it stored something in. The `PendingCommit` keeps the report. A caller with a block client of its own passes `PartitionInfo::group` to `begin_work` first. It finds the primary through the lookup service and keeps where it found it: a commit starts from that cached location, and asks again on `NotPrimary`, or once the primary has been silent for one window (two for a primary just located). It sends a commit again on silence, `Busy` or `Unavailable`, follows a new primary with the same `commit_id`, taking answers only from the primary it asks now, and returns `InDoubt` after `commit_timeout`. While a partition has no primary (an epoch being decided), and after `NotReady`, it pauses 10 ms, doubling up to half the `request_timeout` (`Backoff`), from 10 ms again once a primary is located (in `resume`) or for a primary not found before in the call (in `ask_primary`); every pause is cut short at the deadline (`docs/single-server-plan.md`, section 7.1).
-- `lookup/partitions.rs`: the lookup service's side (with `PartitionMembers`, which only a reshape writes, and `PartitionSummary`): partition servers (kept apart from block servers), `CreatePartition`, `LocatePartition`, and each epoch's steps (journal it, `Promise` with a stamp, choose the most advanced log among the members' first votes in the epoch, keeping the previous primary on a tie, then the member that is primary for the fewest partitions (a new partition gets the group of `1..=LookupConfig::groups` with the fewest partitions, for good), then the lowest address; journal and send `Appoint`). An answer from a member that voted in the epoch already starts the epoch again above it, so an epoch is not used twice even if the journal lost its tail. New epochs start at creation, when a primary goes silent, and when it registers again without being primary. Three journal records: `PartitionCreated`, `EpochStarted` and `PrimaryAppointed`.
-- `wire/partition.rs`: `TreeCaps`, `PartitionMeta` (with the partition's group), `LogEntry` (65 bytes; 80 in memory), `NO_GROUP`, `CommitRejection`, `Outcome` and the registration report. The messages are in `wire/message.rs` (`Append` carries the primary's commit point, `commit`).
-- `partition_tests/`: the commit protocol on a `SimCluster` (`between.rs`: the roots a recording merge function is given, a no-op entry after a change of primary left out, the limit, the largest `Evaluate` in a frame; `commits.rs`: stale, repeats, late duplicates; `merges.rs`: merges, conflicts, system keys, a panicking merge function, on partitions of type `named` with `model::registry()`, each proposal's write set and stamp written by hand with `named::write_metadata`; `bases.rs`: `UnknownBase`, `Busy`, `BaseTooOld` before and after a failover, and a base passed long ago still too old after later commits; `servers.rs`: a worker cut off from the block servers, several partitions on one server, primaries spread over the same members; `crashes.rs`: a member losing power while appending, and, with fixed 30 ms syncs, the only member of two partitions losing power just after a sync ends, with the other log's entry in the next, and every member losing power just after a move) and end-to-end runs on `LocalNetwork` threads (`local.rs`; the second with syncing on, a sync thread and a `log_tail` of 4). `partition_tests/measure.rs`: the ignored `the_log_s_costs`, which drives one server by hand and reports a log's files, start, take-over and memory (`docs/commit-log-plan.md`, step 4). `partition_tests/by_hand.rs`: replication and failover with a real lookup service and partition servers, every message delivered or lost by the test, and workers played by the harness; with the commit-log plan's tests: uncommitted entries staying in the log over five epochs, a replica down while its entries moved out, a commit sent again found among the old entries (in two pieces, a copy sent during the search, and after a change of primary), a client forgotten, an old entry that cannot be read, and the review's (5 December 2026): a new primary moving nothing past its own commit point, a log marked failed stopping the server at the next sync, searches waiting bounded and sharing each tick, and a client with nothing queued or rejected not remembered. It also has a clock set back, after which no entry's time goes down, and a commit refused for its group. `partition_tests/model.rs`: the model test with faults, with clients on hosted threads that sometimes resume an earlier commit after a later one, and that replace or append, so that appends from one base are merged; each entry's write set is checked, an append's `from` being the record's length in the entry before, and a merged append's record must still start with the bytes it had in the commit's base. Its own waits (for the partition to open, for its head, for the clients to end a round) fail the test after `PATIENCE`, 60 seconds of simulated time. Its body is `run_model(seed, single, totals)`: `the_model_with_faults` runs it with four block servers and three partition servers, `the_model_in_the_single_shape` with one of each, every service crashing one step in 500 and no server stopped. `commits.rs` also has `a_partition_just_created_is_usable_within_a_few_pauses`. The append merges are also tested on trees built by hand in `model/tests/records.rs`.
+- A *partition* is one named database. It has a type, a commit log, and *caps*, which are the size limits of its trees' nodes.
+- The partition's *members* are the partition servers that hold a copy of its log. One member is the *primary*, and the others are *replicas*.
+- An *epoch* is a numbered period in which one server at most is the primary. The lookup service starts each epoch and names its primary.
+- The *head* is the last committed entry. The *commit point* is its index, as far as a server knows it.
+- The *base* of a commit is the entry its client started from.
+- The *proposal* is the tree whose root a commit asks to have added.
+- A *no-op entry* repeats the root of the entry before it. A new primary adds one at the start of its epoch.
+- The log's *start* is the last entry that has moved out of memory and into the log's old file.
+- A *group* is a set of partitions that share block files. A partition's trees use only the blocks of its own group.
+- The *line* and the *cut* are in every entry, for the clean-up of old blocks. The line is a block id: a block below it may be deleted once no kept version uses it. The cut is the index of an entry: every version from that entry on is kept.
+
+The file comments and rustdoc describe what each part does. This file keeps the decisions, the rules that several files share, and the traps. `docs/partition-service-plan.md` is the original design, and its Implementation notes say where the code departs from it. `docs/commit-log-plan.md` is the design of the old file and of the primary's memory.
+
+## Decided with the user
+
+- Commits are checked within one partition, never across two.
+- Every client that commits to a partition talks to its one primary. The client blocks until its commit is answered.
+- The members are fixed when the partition is created, and only a reshape changes them. An entry is committed once a majority of them hold it. The log follows the rules of the Raft protocol, but the lookup service chooses the primary in place of a vote among the members.
+- The type's *merge function* runs on every commit, on the primary's worker thread. It accepts, merges or rejects.
+- A merge function compares the base, the head and the proposal. It may also read the entries between the base and the head, which was a later exception to this decision. Only the catch-up of `tables` uses it (`docs/schema-change-plan.md`, section 9).
+- A base is limited by how long it has been out of date (`max_base_age`), not by how many commits have passed it.
+
+## Committing
+
+### The checks on a commit
+
+`on_commit`, `search_from` and `after_search` in `partition.rs` make these checks, in this order. The numbers in the comments of that code are different ones.
+
+1. The server is not the primary in the commit's epoch: `NotPrimary`. It is, but its no-op entry is not committed yet: `NotReady`.
+2. This primary has already rejected the commit for good: the same answer again. It keeps only the last such rejection of each client, and gives it only while nothing later from that client has been answered or queued.
+3. The commit is already waiting: no new answer. The answer goes to the latest request when it is ready.
+4. The base's root cannot be read from the old file: `Unavailable`.
+5. The log is searched from the base to the head for an entry of the same client. An entry with the same `commit_id` means `Committed`. A later commit of the client means `Superseded`. This step is skipped if the base is not an entry of the log.
+6. This primary has answered or queued a later commit of the client: `Superseded`.
+7. The base is not an entry of the log: `UnknownBase`.
+8. The commit's blocks were written for another group: `WrongGroup`.
+9. The base has been out of date for longer than `max_base_age`: `BaseTooOld`.
+10. `max_queue` commits are queued already: `Busy`.
+
+A commit that passes them all is queued.
+
+### The search for a commit sent again
+
+- **A commit must be sent again on the base it was first sent on.** The search starts from the base, so it can miss the commit's entry if the base has changed. The commit could then be added twice. `PartitionClient` keeps the base in its `PendingCommit` for this reason.
+- The primary keeps no table of commit ids. The search is the only way it finds a commit that it added before.
+- A primary's searches together read at most `SEARCH_PIECE` entries between two ticks. A search that needs more goes on in `tick`, where the waiting searches share the budget equally. It then runs to the head as it is at that time.
+- At most `max_queue` commits wait for their search. Another one whose search would have to wait is answered `Busy`.
+
+### Evaluating and adding
+
+- The primary works on one commit at a time. It does not evaluate the next until the entry before is committed, so the head that a worker is given is always a committed entry.
+- An entry that moves the *line* takes its turn between two commits, so no commit is being evaluated when it is added. The primary answers the lookup service's `MoveLine` only when a committed entry holds that line. `.claude/rules/reclaim.md` says how the line is chosen.
+- Every entry that a primary adds is made from `Log::next_entry`. This keeps the times from going down, and carries the line and the cut forward.
+- `Evaluate` carries the roots between the base and the head, up to `max_between` of them. If there are more, it carries none, and `Proposal::between` is `None`. A commit whose roots cannot be read from the old file is answered `Unavailable`.
+- A worker calls `begin_work` with its partition's group before each job, so that a merged tree is written to blocks of that group.
+- A worker flushes a merged tree before it answers, so that no entry names a root that cannot be read.
+- A worker that has not answered within twice `evaluate_timeout` is replaced, and its commit is answered `Unavailable`.
+- A partition whose type is not in the server's `Registry` gets `HeadOnly`, which rejects every commit whose base is not the head. `Registry::new()` is empty. `model::registry()` has the library's types.
+- This layer knows no record key and no type but `HeadOnly`. The rules for keys and for merging records belong to the model library (`.claude/rules/model.md`). `docs/append-plan.md`, sections 6 to 8, is the design for merging appends.
+
+### The age of a base
+
+- A base with the same root as the head has no age, even if no-op entries have been added after it.
+- The primary keeps about 1,000 commit times, not one for each entry. A base can therefore seem younger than it is by up to a thousandth of `max_base_age`. It never seems older.
+- A new primary does not know when earlier entries were committed. It treats them all as committed when it took over.
+
+### What the primary remembers of clients
+
+The primary remembers a client only once it has queued a commit of that client or rejected one for good. It forgets a client that it has not heard from for one to two `max_base_age`s, but never one with a commit waiting.
+
+## The log and its files
+
+The comment at the top of `partition/log.rs` gives the format of both files. `Log::move_out` gives the steps of a move.
+
+### Syncing
+
+- Nothing that depends on the log leaves the server until the sync that covers it has ended. This holds for the `Append`s to replicas too, so no member counts an entry before the primary has it on disk.
+- A log marked *failed* stops the server when it next begins or ends a sync, even if nothing is left to sync. Three things mark it: a failed sync of the log's own file, a move that fails after its rename, and a failure to make the name of a new log or a new old file durable.
+- Creating a log and moving entries sync their files even when `sync_log` is off.
+- `open` syncs the directory before it deletes or renames anything, since a crash may have left a rename that is not durable yet. `docs/directory-sync-plan.md` is the design of these directory syncs.
+
+### Moving entries to the old file
+
+- `tick` moves entries once a log holds `2 * log_tail` of them in memory. The last `log_tail` always stay.
+- **Only entries that this server knows to be committed may move**, because an entry in the old file is never replaced. What it knows depends on its role:
+  - A primary uses its own commit point alone. That begins at the log's start when it takes over, and may be behind what the server knew as a replica.
+  - A replica uses the commit point that the primary's `Append`s carry, but never past the entries it has matched. If it was the primary before, it also keeps the commit point it had then.
+  - After a restart, a server knows only the log's start.
+- A move that fails before its rename moves nothing, and is tried again after `retry_interval`. Two of these early failures mark the log failed instead: the sync of the log itself, which comes first, and the sync of the directory on the log's first move.
+
+### Reading the log
+
+- `entry`, `root_at`, `epoch_at` and `line_at` read memory only. Use them at the start or after it, but `entry` only after it. The `read_` calls also read the old file, and can fail.
+- One damaged entry in the old file does not stop the partition. A read that needs it fails with `Rejected { Io }`, which the client reports as `Unavailable`. A replica that needs it stays behind.
+- A replica does not check an entry at or before its start against an `Append`. Such an entry is committed, so the primary has the same one.
+
+### When a server refuses to start
+
+A server refuses to start if a log is damaged, because the member could have voted or acknowledged entries that it would then have forgotten. There are two cases:
+
+- The log's first record is not whole. A log is written under a temporary name and then renamed, so a crash cannot cause this.
+- The old file is missing although entries have moved out, holds fewer entries than have moved out, or reaches past the log's last entry.
+
+A damaged record later in the log is not such a case. The log is cut there, since a crash can leave one. Entries in the old file past the start are not one either, if they are within the log. A move that did not finish leaves them, and the next move writes over them.
+
+### Other users of the log's files
+
+The reshape (`engine/reshape.rs`) reads, checks, copies and writes these files in a stopped system. It uses the functions that `partition.rs` re-exports from `log.rs`. A change to the format reaches it too.
+
+## Epochs and choosing a primary
+
+The comment at the top of `lookup/partitions.rs` gives the steps of an epoch and the order in which a primary is chosen.
+
+- **A member votes at most once in an epoch**, so two elections in one epoch cannot both reach a majority. If a member has already voted in the epoch, the lookup service starts a later one. An epoch is therefore never used twice, even if the lookup service's journal has lost its last records.
+- A server becomes primary only in an epoch that it promised since it last started. A late `Appoint` therefore cannot make it primary again after a restart.
+- An entry of an earlier epoch is committed only when an entry of the current epoch after it is. This is why a new primary adds a no-op entry, and answers `NotReady` until that is committed.
+- A primary steps down when it learns of a later epoch. It answers its waiting commits `NotPrimary`.
+- A new partition goes to the group with the fewest partitions, and keeps that group for good.
+- The lookup service keeps partition servers apart from block servers.
+- Only the reshape writes the journal record `PartitionMembers`.
+
+## The client
+
+`PartitionClient` is in `partition/client.rs`.
+
+- A caller with a block client of its own passes `PartitionInfo::group` to `begin_work` before it writes, and passes the block client's `written()` to `commit`.
+- `resume` sends a commit again with the same `commit_id`, and follows it to a new primary. `commit` itself runs through `resume`.
+- **Only an answer from the primary asked now counts.** A late rejection from an earlier primary can be about a commit that the new primary has added.
+- A commit is sent again on silence, `Busy`, `Unavailable` and `NotReady`. After `commit_timeout` it returns `InDoubt`.
+- The client starts from where it last found the primary. It asks the lookup service again on `NotPrimary`. For a commit, it also asks again after one silent `request_timeout`. It allows two if it located the primary, or had an answer from it, during the same call.
+- While a partition has no primary, the client pauses for 10 ms at first and up to half the `request_timeout`. `docs/single-server-plan.md`, section 7.1, gives the reasons.
+
+## Where things are
+
+- `partition.rs`: `PartitionServer`, its settings, the checks on a commit, the queue, the worker's jobs, and when entries move.
+- `partition/replicate.rs`: the primary's state in memory, `Append` on both sides, promising, taking over, and the commit point. `search` and `roots_between` are here too.
+- `partition/log.rs`: a member's log and its two files.
+- `partition/worker.rs`: the worker's loop. `WorkerHost` and `LocalHost` are in `host.rs`.
+- `partition/merge.rs`: `MergeFunction`, `Proposal`, `Decision`, `HeadOnly` and `Registry`.
+- `partition/client.rs`: `PartitionClient`.
+- `lookup/partitions.rs`: the lookup service's part, which is the table of partitions and their epochs.
+- `wire/partition.rs`: the values that the messages carry. The messages are in `wire/message.rs`.
+
+## Tests
+
+The comment at the top of each test file says what it covers. The tests that span services are in `partition_tests/`.
+
+- `by_hand.rs` is the place for a test of replication or failover that depends on which message arrives. The test itself delivers or loses each message, and the harness plays the workers.
+- The other files run on a `SimCluster`, except `local.rs`, which runs on real threads, and `measure.rs`. `measure.rs` holds an ignored test that measures what a log costs.
+- `model.rs` is the model test with faults. `run_model` runs it with several servers, and with one of each. Its waits fail the test after `PATIENCE` of simulated time.
+- Some limits are smaller in tests, so that ordinary tests cross them. `log_tail` is 4 in `sim_partition_config`, and `SEARCH_PIECE` is 16.
+- A test that commits to a `named` partition without its handle writes the model's own records with `named::write_metadata`. These are the write set, which lists the changed records, and the stamp, which is the index of the base.
+- Cases of the record-level merge belong in `model/tests/records.rs`, not here.

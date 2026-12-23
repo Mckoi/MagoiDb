@@ -63,11 +63,6 @@ fn run(options: &Options, dir: &std::path::Path, n: u64) -> Result<()> {
         ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
-    config.block_server.sync_writes = options.sync;
-    config.block_server.read_workers = options.read_workers;
-    config.block_server.scrub_rate = options.scrub_rate;
-    config.partition_server.sync_log = options.sync;
-    config.lookup.sync_journal = options.sync;
     let engine = Engine::local(dir, config).map_err(|e| format!("starting: {e}"))?;
     engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)

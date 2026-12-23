@@ -1,4 +1,4 @@
-//! Edits against a model, system keys, and the write set a commit sends.
+//! Edits against a model, system keys, and the edit log.
 
 use std::collections::BTreeMap;
 use std::io;

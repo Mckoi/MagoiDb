@@ -122,10 +122,10 @@ impl LookupConfig {
 /// How many client ids one journal record reserves.
 const CLIENT_ID_BATCH: u32 = 64;
 
-/// The name of the journal file in the service's directory.
 /// The most blocks or partitions one reply lists.
 const LISTED_AT_ONCE: usize = 4096;
 
+/// The name of the journal file in the service's directory.
 pub(crate) const JOURNAL_FILE: &str = "lookup.journal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

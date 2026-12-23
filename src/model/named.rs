@@ -364,7 +364,8 @@ pub fn view_at<C: Connector>(
 }
 
 /// A transaction of the reference model: a tree transaction ([`engine::Tx`]) with the
-/// model's key rule, whose `commit` writes the write set. Dropping it discards it.
+/// model's key rule. Its `commit` finishes the log and writes the write set and the
+/// commit stamp. Dropping it discards it.
 pub struct Tx<C: Connector = LocalConnector> {
     tx: engine::Tx<C>,
     log: Log<Op>,

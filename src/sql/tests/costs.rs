@@ -3690,7 +3690,7 @@ fn rule14_forms(key: &str, column: &str, limit: u64) -> Vec<(&'static str, Strin
 
 /// Part seven (`docs/sql-ordered-reads-plan.md`, section 18), A before gate 1 and B before
 /// gate 2: run by hand on the laptop server in a release build, `SQL_COSTS_DIR=<dir> cargo
-/// test --release -p db sql_costs_part_seven -- --ignored --nocapture`, `SQL_COSTS_ROWS` the
+/// test --release -p magoidb sql_costs_part_seven -- --ignored --nocapture`, `SQL_COSTS_ROWS` the
 /// rows (default `100000,1000000`), `SQL_COSTS_ONLY` `analysed` or `guessed` for one of the
 /// two, `SQL_COSTS_SEVEN` the parts (`a`, `b`; both by default), `SQL_COSTS_B` B's groups
 /// (`chains`, `arms`, `groups`, `rule14`; every one by default), `SQL_COSTS_FORMS` rule 14's

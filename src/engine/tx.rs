@@ -132,11 +132,10 @@ impl<C: Connector> Tx<C> {
     /// edit. It is held in memory only, never stored or sent, for a model's commit to
     /// process.
     ///
-    /// The kind is decided before the edit runs, so an edit that fails still counts as
-    /// one of its kind; two kinds on one key make [`EditKind::Changed`]; an edit of no
-    /// bytes, and the removal of a missing record, note nothing; a compaction that
-    /// changes nothing notes nothing, and one that fails is noted, since it may have
-    /// rewritten part of the record.
+    /// An edit that fails still counts as one of its kind, since it may have changed part
+    /// of the record. Two kinds on one key make [`EditKind::Changed`]. An edit of no
+    /// bytes, the removal of a missing record, and a compaction that changes nothing note
+    /// nothing.
     pub fn edits(&self) -> impl Iterator<Item = (RecordKey, EditKind)> + '_ {
         self.edits.iter().map(|(&key, &kind)| (key, kind))
     }
@@ -331,8 +330,9 @@ impl<C: Connector> Tx<C> {
         self.note_as(key, EditKind::Changed)
     }
 
-    /// [`note`](Self::note), with what the edit does. The kind is decided here, before
-    /// the edit runs, so an edit that fails still counts as a change of its kind.
+    /// [`note`](Self::note), with what the edit does. It is called before the edit runs,
+    /// so an edit that fails still counts as one of its kind. Only
+    /// [`compact`](Self::compact) calls it after, since a compaction may change nothing.
     pub(super) fn note_as(&mut self, key: RecordKey, kind: EditKind) {
         self.edits
             .entry(key)

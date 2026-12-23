@@ -3,8 +3,93 @@ paths:
   - "src/bin/load/**"
 ---
 
-# Load tool (`src/bin/load/`)
+# Load tool (`src/bin/load/`, `docs/service-throughput-plan.md`)
 
-The load tool of `docs/service-throughput-plan.md`, section 3, the binary `load`. `main.rs` holds the entry point and the usage line, `options.rs` the command line, `cluster.rs` the cluster it starts, `clients.rs` the timed clients and their seeded generator, `scenarios.rs` one function for each scenario, and `report.rs` the summaries and counter tables. It runs a lookup service, `--servers` block servers (three by default) and, for commits, as many partition servers (with `magoidb::model::registry()`, and the `commits` scenario's partitions of type `named`, each commit's write set and stamp written by hand with `named::write_metadata`) on `LocalNetwork` threads, in directories on disk, with syncing on, and reports what the clients saw (rates, p50, p99, slowest) and each runner's counters. Scenarios: `writes`, `reads`, `seals`, `commits` (which prints, after each run's counters' label, the height of partition `p0`'s tree at the end, so that block syncs a commit can be read against the levels a flush writes), `flushes` (a B-tree flushed with 4 MiB windows, so that a flush's blocks are in flight together, and one block at a time), `write-data DIR` / `read-data DIR` for reads that miss the page cache in a later run, `settle DIR` (asks for every open block of a data set to be sealed and waits until all are, so that a set written with `--no-sync` reads only sealed blocks, as the kept sets do), and `tables` (`tables.rs`, not in `all`: the table model's build step 4, on a `Engine::local` system with the default 64 MiB tree memory budget, eight tables of the same rows loaded with `tables::Tx::load_table` at each of `--rows` sizes (each table's one index named `ix_` and the table's name, since an index's name is unique in the partition), timing a row by id, index reads, inserts alone and inserts as whole transactions, with and without the cache of probed rows), and `tables-writers` (`writers.rs`, not in `all`: the table model's build step 7, several writers committing one change each to one table of `--rows` rows, for each `--clients` count, with the merge's cache of probed rows off and on, each on its own system, reporting merged and refused commits), `catch-up-reads` (`catch_up.rs`, not in `all`: `docs/schema-change-plan.md` build step 1, the gate: a table of `--rows` rows (1M) and `--ops` entries (10,000) each updating one row, then, each run on a block client with the worker's 16 MiB cache starting empty (one idle client set, a view held open so the run's client is new), the views and the logs of the last 100, 1,000 and 10,000 entries, and two row reads and a search of each index for 400 changed rows) and `index-build` (`build.rs`, not in `all`: build step 7, an INTEGER index with a prefix and a TEXT index without, each built alone and beside a writer changing up to 500 or 30 rows in the indexed column, at each of `--rows` sizes), `sql-costs` (`sql_costs.rs`, not in `all`: `docs/sql-counts-plan.md`, section 9, part one, its step 2 gate: one table `c` of `--rows` rows (100,000 and 1,000,000) with an INTEGER key, an INTEGER of 100 values, one distinct, a TEXT column indexed without a prefix and an index on two columns, loaded with `load_table`; in three rounds, each its own transaction, a row walked by `Tx::rows` (the unit), a row by `Tx::get`, a search of each index (`index_range` opened and its first id read), `index_count` of the same range with the cache of probed rows off, on, and on followed by the search (each cached call in a transaction of its own, begun untimed, so that its cache is empty as a plan's first count finds it, and the index's length read in it untimed, as a plan's gather does, so that the first call's check of the schema is not timed), a count of half the table, and the crossing: the ids of 1 row in 4 to 128 spread evenly and bunched, read by `Tx::get` and by one walk, each after an untimed walk of the whole table; it prints each round's mean, in time and in rows walked, the least and greatest, and each spacing's by-id over walk; through the public calls of `tables` alone, `--ops` calls a line, default 4,000; section 9's part two, the choices timed, is not here but an ignored test that prints, `src/sql/tests/costs.rs`, since a choice is forced through the SQL layer's test-only `Choices`), and `sync-probe DIR` (`probe.rs`, not in `all`: `docs/sync-thread-plan.md` build step 1, the gate: one thread appends open-block-sized entries (`--size` bytes after a 16-byte header) to a new file at `--rate` a second (1,000) for `--seconds` (10) each of five ways, alone, inline (append what is due, then sync, as the runner does today), and beside a thread that syncs the same `Arc<File>`, a `try_clone` of it, or the file opened a second time, two rounds, the second in reverse order; it reports each way's append and sync times, the appends over 1 ms and each thread's share of the run in its calls). Options include `--clients`, `--size`, `--batch` (allocations per `write_many`), `--seconds`, `--mib`, `--dir`, `--scrub-rate`, `--read-workers`, `--rows`, `--ops` (calls each `tables` run times, and each `sql-costs` line a round), `--rate` (appends a second, `sync-probe`), `--no-sync` and `--sync-thread` (each service's syncs on a sync thread of its own, `RunSettings::sync_thread`, off by default as in the library), `--servers N` (`docs/single-server-plan.md`: N block servers with N copies and, for commits, N partition servers with N members; the scenarios on `Engine::local` get the same shape, `LocalConfig::single()` at 1) and `--open-pool N` (the lookup service's `open_pool_size`). `--clients` also sets `commits`' runs: each count on one partition and on a partition each, in place of 1/1, 4/1 and 4/4. The load tool's own cluster writes no shape file. The first line shows the machine, syncing, the sync thread, the read workers and the open pool, and the second the shape; for a service whose syncs went to its sync thread, the counters add the share of the run syncs were in flight, the frames handled during them, the largest release and the waits at the byte bound. The numbers that decide later steps are taken on the second machine (an older laptop), and are recorded in the plans' Implementation notes.
+The load tool measures how fast the database is. It is the binary `load`, which `cargo run --release` runs. It starts a real system, with its services on threads and its files on disk, runs clients against it for a while, and prints what they saw.
 
-The `commits` scenario writes its trees by hand, so each of its clients calls `begin_work` with its partition's group before each commit. Without that the primary refuses the commit. `--sweep S` runs a sweeper beside `commits`, which looks for new versions every S seconds. Each run then says how many versions the sweeper was behind when the clients stopped, and how long it took to look at them.
+The first comment of `main.rs` lists the scenarios and the options. The first comment of each larger scenario's file says what it measures and how. This file keeps what those do not say: how to take numbers that can be trusted, the traps, and what to change together.
+
+## Terms
+
+- A *scenario* is one kind of measurement, named on the command line, such as `writes`. With no name, the tool runs `all`: `writes`, `reads`, `seals`, `commits` and `flushes`. The others run only by name.
+- A service's *runner* is the loop that gives it its messages. It keeps *counters*, such as the frames it handled and the time of each sync.
+- The words of the block services (allocation, open and sealed block, open pool, group, shape) are defined in `.claude/rules/block-services.md`. The *sweeper* finds the space that no version of a partition uses (`.claude/rules/reclaim.md`).
+- A *data set* is a directory of allocations that `write-data` writes and keeps, for a later run to read.
+- The *laptop server* is the older, slower machine that is closest to the hardware the system is meant for. Some plans and comments call it the second machine.
+
+## Two kinds of system
+
+- **The tool's own cluster** (`cluster.rs`) runs the scenarios of `scenarios.rs`: those of `all`, and `write-data`, `read-data` and `settle`. The tool opens each service itself and reads its counters.
+- **A system made with `Engine::local`** runs five scenarios, each in a file of its own: `tables`, `tables-writers` (`writers.rs`), `catch-up-reads` (`catch_up.rs`), `index-build` (`build.rs`) and `sql-costs`. These measure the calls of the table model, and print no counters.
+- `sync-probe` (`probe.rs`) starts no system. It only appends to files and syncs them.
+
+`--servers N` sets the shape of both kinds: N servers of each kind, N copies of each block and N members of each partition.
+
+## Taking measurements
+
+- **Decide from numbers taken on the laptop server.** Its syncs are several times slower than the development PC's, so the two can point to different conclusions. Give the PC's numbers only beside them.
+- Its disk changes speed within minutes. Run what you compare in turns, more than once, and suspect the disk before the code when one run stands out.
+- Record the numbers in the Implementation notes of the plan that they decide. The first line of the output says what machine and settings they are for.
+- New numbers from `read-data`, or from `commits` with `--sync-thread`, also update `docs/client/introduction.md`, section 4.
+
+### Reads that miss the page cache
+
+A read of a data set just written comes from the operating system's page cache, and the tool cannot empty that cache. So one run writes the data set and a later run reads it, after a restart of the machine or with a data set larger than its memory.
+
+1. `write-data DIR` writes the data set. A large one can be written with `--no-sync`.
+2. `settle DIR` has every open block sealed, and waits until all are. Without it, some of the later reads would come from open blocks.
+3. `read-data DIR` reads each allocation once at most, half of them alone and half beside writers.
+
+- **`read-data` adds to the data set.** Its writers write into the same directory, and those allocations are never read.
+- Give all three the same `--servers`. The tool's own cluster writes no shape file, so the directory does not record its shape.
+- The scrub reads every sealed file once after the start, which also brings it into the page cache. `--scrub-rate` sets how fast.
+
+### `commits`
+
+- The clients build their trees by hand and do not go through a model. So each one calls `begin_work` with its partition's group before a commit, or the primary refuses the commit. It also writes the commit's write set and stamp, with `named::write_metadata`.
+- After each run it prints the height of the first partition's tree. A flush writes at least one block for each level, so read the number of block syncs for each commit against the height.
+- With `--sweep S`, the run also says how many versions the sweeper was behind when the clients stopped, and how long it took to catch up.
+
+### The cost of reads for the SQL planner
+
+`sql-costs` measures single reads through the public calls of `tables`. To time a whole statement with a plan that the planner did not choose, use the ignored tests of `src/sql/tests/costs.rs` instead. Only the crate's own tests can force a choice (`Choices`).
+
+## Traps
+
+- **There is no sweeper without `--sweep`**, on either kind of system. A system made with `LocalConfig::default()` has one, so turn it on to measure what an application gets.
+- `timed` has each client make one call before the clock starts, so that its first contact with the services is not in the numbers.
+- The block clients of the tool's own cluster have no cache, so that every read goes to a server. Those of an `Engine::local` system have one.
+- `take_counters` returns each service's counters since the last call, and sets them to zero. `timed` takes a function that runs just before the clock starts: call `reset_counters` there.
+
+## Changing the tool
+
+**To add a scenario:**
+
+1. Add it to `Command`, and to `parse` and `run` in `options.rs`.
+2. If it takes a directory, add it to `print_machine`, so that the first line names that directory.
+3. Describe it twice in `main.rs`: in the first comment, and in `usage`, which `--help` prints.
+4. If it is large, give it a file of its own, whose first comment says what it measures.
+
+**To add an option:** add it to `Options` and `parse`, and describe it twice in `main.rs` as above. An option that changes a setting of the services must reach both kinds of system. Set it in `Options::local_config` for the scenarios on `Engine::local`, and in `Cluster` for the tool's own cluster. `Cluster` takes only the lookup service's settings from `local_config`.
+
+## Where things are
+
+- `main.rs`: the entry point and the two descriptions of the command line.
+- `options.rs`: the command line, and the first lines of the output.
+- `cluster.rs`: the tool's own cluster, its clients and its sweeper.
+- `clients.rs`: the timed run, the writers and readers, and a seeded generator.
+- `report.rs`: the summary of the clients' times, and the tables of counters.
+- `scenarios.rs`: the scenarios on the tool's own cluster.
+- The other files each hold one scenario, as listed above.
+
+These plans say why each scenario was made, and hold its numbers:
+
+| Scenario | Plan in `docs/` |
+| --- | --- |
+| Those of `scenarios.rs` | `service-throughput-plan.md` |
+| `tables`, `tables-writers` | `table-model-plan.md` |
+| `catch-up-reads`, `index-build` | `schema-change-plan.md` |
+| `sql-costs` | `sql-counts-plan.md`, section 9 |
+| `sync-probe`, and `--sync-thread` | `sync-thread-plan.md` |
+| `--servers` | `single-server-plan.md` |
+| `--sweep` | `reclaim-space-plan.md` |

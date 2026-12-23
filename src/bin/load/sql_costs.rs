@@ -128,15 +128,10 @@ fn run_size(options: &Options, n: u64, ops: usize) -> Result<()> {
         .dir
         .join(format!("db-sql-costs-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut config = LocalConfig {
+    let config = LocalConfig {
         registry: magoidb::model::registry(),
         ..options.local_config()
     };
-    config.block_server.sync_writes = options.sync;
-    config.block_server.read_workers = options.read_workers;
-    config.block_server.scrub_rate = options.scrub_rate;
-    config.partition_server.sync_log = options.sync;
-    config.lookup.sync_journal = options.sync;
     let result = (|| {
         let engine = Engine::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
         engine

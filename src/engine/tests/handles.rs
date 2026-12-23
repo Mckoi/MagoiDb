@@ -836,9 +836,9 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
     assert!(matches!(tx.commit(), Err(Error::Tree(_))));
 }
 
-/// An append or a compaction that fails is still noted, as what it would have been:
-/// the key is noted before the edit runs, since an edit applied in pieces can fail part
-/// way and leave some of them.
+/// An append or a compaction that fails is still noted, as what it would have been,
+/// since it can fail part way and leave some of its changes. An append is noted before
+/// it runs. A compaction is noted after it runs, unless it changed nothing.
 #[test]
 fn a_failed_append_or_compaction_is_noted_as_one() {
     let (c, engine) = cold_cluster_with("magoi_failed_kinds", |s| s.block_client.cache_budget = 0);

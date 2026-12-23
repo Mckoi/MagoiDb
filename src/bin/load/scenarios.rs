@@ -298,7 +298,7 @@ pub(crate) fn commits(options: &Options) -> Result<()> {
     let duration = options.seconds(5.0);
     println!();
     println!(
-        "== commits: records type, one 100-byte record each, {} partition server{}, \
+        "== commits: named type, one 100-byte record each, {} partition server{}, \
          {:.0} s each",
         options.servers,
         if options.servers == 1 { "" } else { "s" },
