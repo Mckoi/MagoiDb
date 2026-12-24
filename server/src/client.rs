@@ -9,6 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use magoidb::engine::{RetentionChange, RetentionReport, Space};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 
@@ -419,6 +420,33 @@ impl Client {
         match self.ask(0, &Request::ListProfiles)? {
             Answer::Profiles(profiles) => Ok(profiles),
             _ => Err(Malformed("no profiles").into()),
+        }
+    }
+
+    /// What the stored bytes are used for, as the server last found it.
+    pub fn space(&mut self) -> Result<Space, Error> {
+        match self.ask(0, &Request::GetSpace)? {
+            Answer::Space(space) => Ok(space),
+            _ => Err(Malformed("no space").into()),
+        }
+    }
+
+    /// What `change` does to the old versions of `database`, or of every one. It is made only
+    /// if `apply` is set.
+    pub fn retention(
+        &mut self,
+        database: Option<&str>,
+        change: RetentionChange,
+        apply: bool,
+    ) -> Result<RetentionReport, Error> {
+        let request = Request::Retention {
+            database: database.map(str::to_string),
+            change,
+            apply,
+        };
+        match self.ask(0, &request)? {
+            Answer::Retentions(report) => Ok(report),
+            _ => Err(Malformed("no retention").into()),
         }
     }
 

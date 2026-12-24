@@ -9,6 +9,7 @@ mod names;
 mod reads;
 mod recovery;
 mod registration;
+mod rewrite;
 mod scrub;
 mod support;
 mod sync;

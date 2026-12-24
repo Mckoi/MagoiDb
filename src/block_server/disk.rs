@@ -2,7 +2,8 @@
 //! server's own thread never waits for it.
 //!
 //! It builds a sealed file from an open one (`BuildSealed`), checks a copied sealed
-//! file (`CheckSealed`), and scrubs a sealed file in place (`ScrubSealed`), and
+//! file (`CheckSealed`), scrubs a sealed file in place (`ScrubSealed`), and writes a new
+//! sealed file that leaves out some of an old one's allocations (`RewriteSealed`). It
 //! answers each with `SealedBuilt`. It never renames
 //! a file, and deletes only its own temporary file after a write of it failed: the
 //! server does the rest, because a worker it has replaced may still be running. Each
@@ -18,7 +19,8 @@ use super::{
 };
 use crate::transport::Endpoint;
 use crate::wire::disk::{DiskOutcome, MAX_DAMAGED, RowPieces, SealRow, row_pieces};
-use crate::wire::{AllocId, Message, allocation_checksum, decode_frame, encode_frame};
+use crate::wire::runs::Pieces;
+use crate::wire::{AllocId, Message, Run, allocation_checksum, decode_frame, encode_frame};
 
 /// The worker's state between messages.
 #[derive(Debug)]
@@ -27,6 +29,8 @@ pub(crate) struct DiskWorker {
     dir: PathBuf,
     /// The rows of the build job being gathered.
     gathering: Option<(u64, RowPieces<SealRow>)>,
+    /// The list of what to keep of the rewrite being gathered, with its job.
+    keeping: Option<(u64, Pieces)>,
     /// The last job answered and its answer, given again for a repeated job.
     last: Option<(u64, Vec<Message>)>,
 }
@@ -36,6 +40,7 @@ impl DiskWorker {
         Self {
             dir,
             gathering: None,
+            keeping: None,
             last: None,
         }
     }
@@ -109,8 +114,63 @@ impl DiskWorker {
                 self.last = Some((job, answer.clone()));
                 Some(answer)
             }
+            Message::RewriteSealed {
+                job,
+                block_id,
+                length,
+                checksum,
+                chunk_size,
+                sync,
+                keep,
+            } => {
+                if let Some((answered, answer)) = &self.last
+                    && *answered == job
+                {
+                    return (keep.offset == 0).then(|| answer.clone());
+                }
+                match &mut self.keeping {
+                    Some((keeping, _)) if *keeping == job => {}
+                    _ => self.keeping = Some((job, Pieces::default())),
+                }
+                let (_, pieces) = self.keeping.as_mut().expect("set above");
+                pieces.add(keep);
+                let keep = pieces.complete()?;
+                self.keeping = None;
+                let version = (length, checksum);
+                let answer = self.rewrite(job, block_id, version, &keep, chunk_size, sync);
+                self.last = Some((job, answer.clone()));
+                Some(answer)
+            }
             _ => None,
         }
+    }
+
+    /// Writes a new sealed file with only what is in `keep` under the job's temporary name.
+    fn rewrite(
+        &self,
+        job: u64,
+        block_id: u64,
+        version: (u64, u32),
+        keep: &[Run],
+        chunk_size: u32,
+        sync: bool,
+    ) -> Vec<Message> {
+        let path = block_path(&self.dir, block_id, SEALED_EXTENSION);
+        let tmp = temp_path(&self.dir, block_id, job, BUILD_EXTENSION);
+        let size = chunk_size as usize;
+        let outcome = match sealed::rewrite(&path, &tmp, block_id, version, keep, size, sync) {
+            Ok(sealed::Rewrite::Written(written)) => return sealed_answer(job, &written),
+            Ok(sealed::Rewrite::Missing(mut ids)) => {
+                ids.truncate(MAX_DAMAGED);
+                DiskOutcome::Damaged { ids }
+            }
+            Ok(sealed::Rewrite::Damaged) => DiskOutcome::Scrubbed { whole: false },
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                DiskOutcome::Failed
+            }
+        };
+        vec![Message::SealedBuilt { job, outcome }]
     }
 
     /// Reads each allocation of the open file at its row's offset and checks it, then

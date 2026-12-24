@@ -1,10 +1,18 @@
 //! Tests of the message encoding: every message round trips, and cut, damaged
 //! or unknown frames are refused.
 
+use std::time::Duration;
+
 use super::*;
+use crate::wire::Snapshots;
 use crate::wire::partition::MAX_DETAIL;
-use crate::wire::sweep::{Checked, GroupSpace, Marked, PartitionSpace, Space};
-use crate::wire::{HEADER_LEN, MAX_FRAME, NO_GROUP, decode_frame, encode_frame};
+use crate::wire::runs::pieces;
+use crate::wire::sweep::{
+    Checked, GroupSpace, Marked, PartitionRetention, PartitionSpace, Picked, Space,
+};
+use crate::wire::{
+    HEADER_LEN, Keep, MAX_FRAME, NO_GROUP, RetentionChange, decode_frame, encode_frame,
+};
 
 /// One of every message, with fields that are not all zero.
 fn disk_messages() -> Vec<Message> {
@@ -121,30 +129,101 @@ fn every_sweep() -> Vec<Sweep> {
         old: 5,
         unfinished: 6,
         dead: 7,
+        given_back: 9,
         looked_at: Some(Time(8)),
         held_by: Some("a partition".to_string()),
         stopped: None,
     };
+    let snapshots = SnapshotSpan {
+        count: 9,
+        oldest: 10,
+        since: Time(11),
+    };
+    let marked = Marked {
+        through: 1,
+        head: 2,
+        version: 3,
+        line: 4,
+        cut: 5,
+        base: 6,
+        since: Time(7),
+        versions: 8,
+        snapshots,
+    };
+    let picked = Picked {
+        cut: 1,
+        since: Time(2),
+        left: 3,
+        gone: 4,
+        snapshots,
+    };
+    let retention = window();
     vec![
         Sweep::Mark {
             partition_id: 1,
             name: "p".to_string(),
         },
-        Sweep::Marked(Marked {
-            through: 1,
-            head: 2,
-            version: 3,
-            line: 4,
-        }),
+        Sweep::Marked(marked),
+        Sweep::PickCut {
+            partition_id: 1,
+            name: "p".to_string(),
+            retention,
+        },
+        Sweep::Picked {
+            picked,
+            added: two_snapshots(),
+            drop_before: 5,
+        },
+        Sweep::Rebase {
+            partition_id: 1,
+            name: "p".to_string(),
+        },
+        Sweep::Rebased {
+            marked,
+            dropped: Some(5),
+        },
+        Sweep::TryRetention {
+            name: Some("p".to_string()),
+            change: RetentionChange {
+                versions: Some(Keep::Forever),
+                at_least: None,
+                snapshots: Some(None),
+            },
+        },
+        Sweep::TryRetention {
+            name: None,
+            change: RetentionChange {
+                versions: None,
+                at_least: Some(9),
+                snapshots: None,
+            },
+        },
+        Sweep::TryRetention {
+            name: None,
+            change: RetentionChange {
+                snapshots: Some(window().snapshots),
+                ..RetentionChange::default()
+            },
+        },
+        Sweep::Retentions(vec![PartitionRetention {
+            name: "p".to_string(),
+            retention,
+            picked,
+        }]),
         Sweep::GetUsed {
             partition_id: 1,
-            from: u128::MAX,
+            from: u128::MAX - 1,
+            to: u128::MAX,
         },
         Sweep::Used {
             used: vec![(1 << 100, 5), (2 << 100, 6)],
+            line: 4,
             done: true,
         },
         Sweep::Check { partition_id: 1 },
+        Sweep::Restart { group: 3 },
+        Sweep::Forget { partition_id: 1 },
+        Sweep::Forgotten,
         Sweep::Checked(Checked {
             version: 1,
             missing: Some(7),
@@ -160,9 +239,35 @@ fn every_sweep() -> Vec<Sweep> {
                 head: 5,
                 marked: 4,
                 live: 3,
+                retention,
+                kept_from: 6,
+                since: Time(7),
+                versions: 8,
+                snapshots,
             }],
         }),
     ]
+}
+
+fn window() -> Retention {
+    Retention {
+        versions: Keep::For(Duration::from_secs(9)),
+        at_least: 4,
+        snapshots: Some(Snapshots {
+            every: Duration::from_secs(5),
+            keep: Keep::Forever,
+            at_least: 6,
+        }),
+    }
+}
+
+fn two_snapshots() -> Vec<KeptSnapshot> {
+    let one = KeptSnapshot {
+        index: 7,
+        time: Time(8),
+        root: Some(u128::MAX - 1),
+    };
+    vec![one, KeptSnapshot::default()]
 }
 
 fn every_message() -> Vec<Message> {
@@ -363,6 +468,7 @@ fn every_message() -> Vec<Message> {
             bytes: vec![9; 10],
         },
         Message::Drop { block_id: 19 },
+        Message::Dropped { block_id: 21 },
         Message::FetchFailed {
             block_id: 20,
             source: NodeId(3),
@@ -371,12 +477,60 @@ fn every_message() -> Vec<Message> {
         },
     ]);
     out.extend(disk_messages());
+    out.extend(rewrite_messages());
     out.extend(partition_messages());
     out.extend(
         every_sweep()
             .into_iter()
             .map(|s| Message::Sweep(Box::new(s))),
     );
+    out
+}
+
+/// One of every message about rewriting a block, with fields that are not all zero.
+fn rewrite_messages() -> Vec<Message> {
+    let runs: Vec<Run> = (1..=4)
+        .map(|n| Run {
+            client_id: n,
+            first_seq: 7 * n,
+            count: n + 1,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for keep in pieces(&runs).into_iter().chain(pieces(&[])) {
+        out.push(Message::Rewrite {
+            block_id: 22,
+            length: 1 << 25,
+            checksum: 80,
+            keep: keep.clone(),
+        });
+        out.push(Message::RewriteSealed {
+            job: 14,
+            block_id: 23,
+            length: 1 << 24,
+            checksum: 81,
+            chunk_size: 32 << 10,
+            sync: true,
+            keep,
+        });
+    }
+    for end in [
+        RewriteEnd::Sealed {
+            length: 1 << 20,
+            checksum: 82,
+        },
+        RewriteEnd::Freed,
+        RewriteEnd::Missing { id: (3 << 32) | 5 },
+        RewriteEnd::Refused,
+        RewriteEnd::Failed,
+    ] {
+        out.push(Message::RewriteEnded {
+            block_id: 24,
+            length: 1 << 25,
+            checksum: 83,
+            end,
+        });
+    }
     out
 }
 
@@ -531,12 +685,28 @@ fn partition_messages() -> Vec<Message> {
             epoch: 2,
             index: 0,
             root: None,
+            line: 0,
+            cut: 0,
         },
         Message::Head {
             epoch: 2,
             index: 5,
             root: Some(1),
+            line: u64::MAX,
+            cut: 3,
         },
+        Message::Reclaimed {
+            index: 4,
+            root: Some(9),
+        },
+        Message::GetSnapshots {
+            name: "p".to_string(),
+        },
+        Message::SnapshotsAre {
+            cut: 4,
+            snapshots: two_snapshots(),
+        },
+        Message::SnapshotsTooClose { least: 5 },
         Message::GetEntry {
             partition_id: 6,
             index: 3,
@@ -549,17 +719,47 @@ fn partition_messages() -> Vec<Message> {
             partition_id: 3,
             epoch: 2,
             line: 77,
+            cut: 8,
         },
         Message::LineMoved {
             partition_id: 3,
             line: 77,
+            cut: 8,
         },
+        Message::SetRetention {
+            name: Some("p".to_string()),
+            retention: window(),
+            only_check: true,
+        },
+        Message::SetRetention {
+            name: None,
+            retention: Retention::default(),
+            only_check: false,
+        },
+        Message::GetRetention { name: None },
+        Message::GetRetention {
+            name: Some("p".to_string()),
+        },
+        Message::RetentionIs {
+            retention: window(),
+        },
+        Message::RetentionTooShort { least: 5 },
+        Message::MoveCut {
+            partition_id: 3,
+            cut: 8,
+            retention: window(),
+            added: two_snapshots(),
+            drop_before: 3,
+        },
+        Message::CutTaken { taken: true },
         Message::ListPartitions { after: 9 },
         Message::PartitionList {
             partitions: vec![ListedPartition {
                 partition_id: 10,
                 group: 2,
                 name: "p".to_string(),
+                retention: window(),
+                snapshots: SnapshotSpan::of(&two_snapshots()),
             }],
             done: false,
         },
@@ -591,9 +791,11 @@ fn partition_messages() -> Vec<Message> {
         Message::GetEntries {
             partition_id: 3,
             from: 8,
+            most: 7,
         },
         Message::Entries {
             head: 9,
+            cut: 2,
             entries: vec![LogEntry::default(); 2],
         },
         Message::Entry {
@@ -653,6 +855,8 @@ fn partition_messages() -> Vec<Message> {
         CommitRejection::Busy,
         CommitRejection::Unavailable,
         CommitRejection::Superseded,
+        CommitRejection::WrongGroup,
+        CommitRejection::Expired,
     ];
     for reason in reasons.clone() {
         out.push(Message::CommitRejected {
@@ -661,9 +865,10 @@ fn partition_messages() -> Vec<Message> {
             head_root: Some(4),
         });
     }
-    let outcomes = [Outcome::Accept, Outcome::Merged(Some(5)), Outcome::Failed]
+    let merged = |root, oldest| Outcome::Merged { root, oldest };
+    let outcomes = [Outcome::Accept, merged(Some(5), Some(9)), Outcome::Failed]
         .into_iter()
-        .chain([Outcome::Merged(None)])
+        .chain([merged(None, None)])
         .chain(reasons.into_iter().map(Outcome::Reject));
     for (job, outcome) in outcomes.enumerate() {
         out.push(Message::Verdict {
@@ -755,8 +960,8 @@ fn every_kind_is_distinct() {
     let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
     kinds.sort_unstable();
     kinds.dedup();
-    // Every one of the 83 variants appears, some more than once.
-    assert_eq!(kinds.len(), 83);
+    // Every one of the 97 variants appears, some more than once.
+    assert_eq!(kinds.len(), 97);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use super::{ReclaimConfig, Space};
 use crate::block_store::ClientConfig;
 use crate::partition::PartitionClientConfig;
 use crate::service::names;
-use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
+use crate::transport::{Endpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, Sweep, decode_frame, encode_frame};
 
 /// A running sweeper. It stops when it is dropped, which must come before the services it
@@ -80,26 +80,44 @@ impl Sweeper {
         Ok(sweeper)
     }
 
+    /// Where it takes requests for its reports, unless it has stopped by itself.
+    pub fn address(&self) -> Option<NodeId> {
+        let collector = self.threads.last()?;
+        (!collector.is_finished()).then_some(self.collector)
+    }
+
     /// Asks the sweeper from `endpoint` what the stored bytes are used for. With `fresh` it
     /// looks at everything again first, however long that takes.
-    pub fn space(&self, endpoint: &LocalEndpoint, fresh: bool) -> io::Result<Space> {
-        let message = Message::Sweep(Box::new(Sweep::GetSpace { fresh }));
-        let frame = encode_frame(1, endpoint.id(), &message);
-        endpoint.send(self.collector, frame);
-        loop {
-            let received = endpoint.recv(Duration::from_secs(1));
-            let frame = received.and_then(|(_, frame)| decode_frame(&frame).ok());
-            if let Some(Message::Sweep(sweep)) = frame.map(|f| f.message)
-                && let Sweep::Space(space) = *sweep
-            {
-                return Ok(space);
-            }
-            if endpoint.is_closed() || self.threads.last().is_none_or(JoinHandle::is_finished) {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "the sweeper has stopped",
-                ));
-            }
+    pub fn space(&self, endpoint: &impl Endpoint, fresh: bool) -> io::Result<Space> {
+        match ask(endpoint, || self.address(), Sweep::GetSpace { fresh })? {
+            Sweep::Space(space) => Ok(space),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// Sends `sweep` to the sweeper at `address` from `endpoint`, which has asked nothing before,
+/// and waits for the answer as long as the sweeper runs. A [`Sweep::Failed`] is an error.
+pub(crate) fn ask(
+    endpoint: &impl Endpoint,
+    address: impl Fn() -> Option<NodeId>,
+    sweep: Sweep,
+) -> io::Result<Sweep> {
+    let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "the sweeper has stopped");
+    let message = Message::Sweep(Box::new(sweep));
+    let frame = encode_frame(1, endpoint.id(), &message);
+    endpoint.send(address().ok_or_else(stopped)?, frame);
+    loop {
+        let received = endpoint.recv(Duration::from_secs(1));
+        let frame = received.and_then(|(_, frame)| decode_frame(&frame).ok());
+        if let Some(Message::Sweep(answer)) = frame.map(|f| f.message) {
+            return match *answer {
+                Sweep::Failed(why) => Err(io::Error::other(why)),
+                answer => Ok(answer),
+            };
+        }
+        if endpoint.is_closed() || address().is_none() {
+            return Err(stopped());
         }
     }
 }

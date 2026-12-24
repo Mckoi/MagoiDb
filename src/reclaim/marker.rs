@@ -1,36 +1,41 @@
 //! A marker: it looks at the versions of partitions, notes which blocks each version added,
 //! and answers questions about them. It does one thing at a time, for the collector.
 //!
-//! # Its files
+//! It keeps what it knows of each partition in files (see [`files`]).
 //!
-//! Each partition has a directory of its own, which holds the links of its versions.
+//! # What it counts as used
 //!
-//! ```text
-//! <number>.piece          links of the period under way, in the order written
-//! <first>-<through>.links the links of a whole period
-//! ```
+//! The *cut* of a partition is the oldest version it keeps. The marker reads it from the
+//! partition's last committed entry, and never works out one of its own. So it cannot run
+//! ahead of what the partition's primary has promised its clients. A partition whose cut has
+//! never moved is looked at from its first version on. If it has moved, the marker walks the
+//! version at the cut whole, and goes on from there.
 //!
-//! A *period* is the versions up to an entry that moves the line. New links are gathered in
-//! memory. They are written to a piece when they take too much of it, and when the marker
-//! stops. At the end of a period its pieces and what is in memory become one file.
+//! A new cut does not count until the marker is told to [`Rebase`](Sweep::Rebase). It then
+//! walks the version at the cut, and leaves out the links of everything before it. That takes
+//! as long as the version is large, so it is done once a day and not each time it could be.
 //!
-//! Every file says how far the partition had been looked at when it was written. After a
-//! crash the marker goes on from the furthest one, and looks at the versions after it again.
-//! A link that is noted twice does no harm.
+//! Some versions from before the cut are kept as snapshots. The lookup service has the list,
+//! and the marker counts what each version on it uses. See [`snapshots`] for how they are
+//! picked and held.
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use super::links::{Link, LinkFile, Merged, Position};
+mod files;
+mod snapshots;
+
+use files::{Partition, Sorted, remove_all};
+
+use super::links::{Link, Position};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::btree::{BTree, BTreeConfig, BTreeError, Snapshot};
 use crate::partition::{PartitionClient, PartitionClientConfig, PartitionError};
-use crate::service::names;
 use crate::transport::Endpoint;
 use crate::wire::sweep::{Checked, Marked, USED_PER_PIECE};
-use crate::wire::{Message, NodeId, Sweep, chunk, decode_frame, encode_frame};
+use crate::wire::{LogEntry, Message, NodeId, Sweep, chunk, decode_frame, encode_frame};
 
 /// How long a marker works on one partition before it answers, though more versions wait. It
 /// bounds how long the other partitions wait. One large version may take longer.
@@ -53,6 +58,11 @@ enum Failure {
     Tree(BTreeError),
     Partition(PartitionError),
     File(io::Error),
+    /// The marker has not compared its snapshots with the lookup service's list yet, or that
+    /// list does not go up to the marker's base.
+    Unsettled,
+    /// The lookup service has a cut that the marker has not looked at yet.
+    Behind,
 }
 
 impl From<BTreeError> for Failure {
@@ -79,127 +89,9 @@ impl std::fmt::Display for Failure {
             Failure::Tree(err) => write!(f, "a version cannot be read: {err}"),
             Failure::Partition(err) => write!(f, "{err}"),
             Failure::File(err) => write!(f, "the sweeper's files: {err}"),
+            Failure::Unsettled => write!(f, "its snapshots are not known yet"),
+            Failure::Behind => write!(f, "it has not been looked at up to its cut yet"),
         }
-    }
-}
-
-/// What a marker knows of one partition.
-#[derive(Debug)]
-struct Partition {
-    dir: PathBuf,
-    /// The files of whole periods, in order.
-    periods: Vec<LinkFile>,
-    /// The pieces of the period under way, in order.
-    pieces: Vec<LinkFile>,
-    next_piece: u64,
-    /// The first version of the period under way.
-    first: u64,
-    /// Links in no file yet, in any order.
-    memory: Vec<Link>,
-    at: Position,
-}
-
-impl Partition {
-    /// The state that the files in `dir` hold. A missing directory is a partition not
-    /// looked at yet.
-    fn open(dir: PathBuf) -> io::Result<Self> {
-        let mut p = Self {
-            dir,
-            periods: Vec::new(),
-            pieces: Vec::new(),
-            next_piece: 1,
-            first: 1,
-            memory: Vec::new(),
-            at: Position::default(),
-        };
-        let listed = match std::fs::read_dir(&p.dir) {
-            Ok(listed) => listed,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(p),
-            Err(err) => return Err(err),
-        };
-        for entry in listed {
-            let path = entry?.path();
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("links") => p.periods.push(LinkFile::open(path)?),
-                Some("piece") => p.pieces.push(LinkFile::open(path)?),
-                // Left by a crash as it was written, or by a check.
-                Some("tmp" | "check") => std::fs::remove_file(path)?,
-                _ => {}
-            }
-        }
-        p.periods.sort_by_key(|f| f.first);
-        p.pieces.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut next = 1;
-        for period in &p.periods {
-            if period.first != next {
-                let why = format!("{}: a period is missing before it", period.path.display());
-                return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-            }
-            next = period.at.through + 1;
-        }
-        if let Some(last) = p.periods.last() {
-            p.at = last.at;
-            p.first = last.at.through + 1;
-        }
-        // Pieces of a period that has its whole file, left by a crash after it was made.
-        let first = p.first;
-        let (old, pieces): (Vec<_>, Vec<_>) = p.pieces.into_iter().partition(|f| f.first < first);
-        p.pieces = pieces;
-        for piece in old {
-            std::fs::remove_file(piece.path)?;
-        }
-        if let Some(last) = p.pieces.last() {
-            p.at = last.at;
-            let number = last.path.file_stem().and_then(|s| s.to_str());
-            p.next_piece = number.and_then(|n| n.parse().ok()).unwrap_or(0) + 1;
-        }
-        Ok(p)
-    }
-
-    fn make_dir(&self) -> io::Result<()> {
-        names::create_dirs_synced(&self.dir)
-    }
-
-    /// Writes the links in memory to a piece. `at` is where the partition is.
-    fn write_piece(&mut self, at: Position) -> io::Result<()> {
-        if self.memory.is_empty() {
-            return Ok(());
-        }
-        self.make_dir()?;
-        self.memory.sort_unstable();
-        let path = self.dir.join(format!("{:012}.piece", self.next_piece));
-        let links = self.memory.iter().map(|&link| Ok(link));
-        let piece = LinkFile::write(path, self.first, at, links)?;
-        self.next_piece += 1;
-        self.pieces.push(piece);
-        self.memory = Vec::new();
-        Ok(())
-    }
-
-    /// Ends the period at the entry looked at last: its links go to one file. A period with
-    /// no links goes on instead, so that a partition at rest gets no files.
-    fn end_period(&mut self) -> io::Result<()> {
-        if self.memory.is_empty() && self.pieces.is_empty() {
-            return Ok(());
-        }
-        self.make_dir()?;
-        self.memory.sort_unstable();
-        let name = format!("{:016x}-{:016x}.links", self.first, self.at.through);
-        let links = Merged::new(&self.pieces, &self.memory, 0)?;
-        let file = LinkFile::write(self.dir.join(name), self.first, self.at, links)?;
-        self.periods.push(file);
-        self.first = self.at.through + 1;
-        self.memory = Vec::new();
-        for piece in std::mem::take(&mut self.pieces) {
-            std::fs::remove_file(piece.path)?;
-        }
-        Ok(())
-    }
-
-    /// Every link with the id `from` or above, in order, each once.
-    fn links(&mut self, from: u128) -> io::Result<Merged<'_>> {
-        self.memory.sort_unstable();
-        Merged::new(self.periods.iter().chain(&self.pieces), &self.memory, from)
     }
 }
 
@@ -275,15 +167,35 @@ impl<E: Endpoint> Marker<E> {
             Sweep::Mark { partition_id, name } => {
                 (partition_id, self.mark(clock, partition_id, &name))
             }
-            Sweep::GetUsed { partition_id, from } => (partition_id, self.used(partition_id, from)),
+            Sweep::PickCut {
+                partition_id,
+                name,
+                retention,
+            } => (
+                partition_id,
+                self.pick(clock, partition_id, &name, &retention),
+            ),
+            Sweep::Rebase { partition_id, name } => {
+                (partition_id, self.rebase(clock, partition_id, &name))
+            }
+            Sweep::GetUsed {
+                partition_id,
+                from,
+                to,
+            } => (partition_id, self.used(partition_id, from, to)),
             Sweep::Check { partition_id } => (partition_id, self.check(partition_id)),
+            Sweep::Forget { partition_id } => {
+                let forgotten = self.forget(partition_id).map(|()| Sweep::Forgotten);
+                (partition_id, forgotten.map_err(Failure::from))
+            }
             _ => return None,
         };
         Some(answer.unwrap_or_else(|failure| {
             if let Failure::File(err) = &failure
                 && is_damage(err)
             {
-                self.forget(id);
+                // What cannot be removed is found damaged again.
+                let _ = self.forget(id);
             }
             Sweep::Failed(failure.to_string())
         }))
@@ -293,11 +205,11 @@ impl<E: Endpoint> Marker<E> {
         self.dir.join(format!("partition-{partition_id}"))
     }
 
-    /// Drops what is known of a partition whose files are damaged. It is then looked at from
-    /// its first version again.
-    fn forget(&mut self, partition_id: u64) {
+    /// Drops what is known of a partition, and its files. It is then looked at from its oldest
+    /// version again.
+    fn forget(&mut self, partition_id: u64) -> io::Result<()> {
         self.known.remove(&partition_id);
-        remove_links(&self.dir_of(partition_id));
+        remove_all(&self.dir_of(partition_id))
     }
 
     fn known(&mut self, partition_id: u64) -> io::Result<&mut Partition> {
@@ -311,17 +223,24 @@ impl<E: Endpoint> Marker<E> {
     fn mark(&mut self, clock: &E, partition_id: u64, name: &str) -> Result<Sweep, Failure> {
         let until = clock.now().after(WORK);
         let from = self.known(partition_id)?.at.through + 1;
-        let (mut entries, mut head) = self.partitions.entries(name, from)?;
-        if head + 1 < from {
+        let mut log = self.partitions.entries(name, from)?;
+        if log.head + 1 < from {
             // The files are of another log than this one.
-            self.forget(partition_id);
-            (entries, head) = self.partitions.entries(name, 1)?;
+            self.forget(partition_id)?;
+            log = self.partitions.entries(name, 1)?;
+        }
+        if log.cut > self.known(partition_id)?.at.through {
+            // What it would go on from is not kept any more.
+            self.start_at_cut(partition_id, name, log.cut)?;
+            log = self.partitions.entries(name, log.cut + 1)?;
+        }
+        if !self.known(partition_id)?.settled {
+            self.settle(partition_id, name, None)?;
         }
         let most = self.most;
-        self.known(partition_id)?;
         let p = self.known.get_mut(&partition_id).expect("opened above");
-        while !entries.is_empty() {
-            for entry in entries {
+        while !log.entries.is_empty() {
+            for entry in log.entries {
                 let root = entry.root.map(BlockKey::from_u128);
                 let (at, mut failed) = (p.at, None);
                 let note = |block: BlockKey, len| {
@@ -334,18 +253,8 @@ impl<E: Endpoint> Marker<E> {
                 if let Some(err) = failed {
                     return Err(err.into());
                 }
-                let moved = entry.line > p.at.line;
-                p.at = Position {
-                    through: entry.index,
-                    root: entry.root,
-                    version: if entry.root == p.at.root {
-                        p.at.version
-                    } else {
-                        entry.index
-                    },
-                    line: entry.line,
-                };
-                if moved {
+                p.at = at.after(&entry);
+                if p.at.line > at.line {
                     p.end_period()?;
                 }
                 if clock.now() >= until || clock.is_closed() {
@@ -355,16 +264,82 @@ impl<E: Endpoint> Marker<E> {
             if clock.now() >= until || clock.is_closed() {
                 break;
             }
-            (entries, head) = self.partitions.entries(name, p.at.through + 1)?;
+            log = self.partitions.entries(name, p.at.through + 1)?;
         }
-        let marked = Marked {
-            through: p.at.through,
-            head,
-            version: p.at.version,
-            line: p.at.line,
-        };
+        let marked = marked(p, log.head, log.cut);
         self.bound_memory()?;
         Ok(Sweep::Marked(marked))
+    }
+
+    /// The entry `index` of the log, which is there.
+    fn entry(&mut self, name: &str, index: u64) -> Result<LogEntry, Failure> {
+        let log = self.partitions.some_entries(name, index, 1)?;
+        let entry = log.entries.into_iter().next();
+        Ok(entry.ok_or(PartitionError::Unavailable)?)
+    }
+
+    /// Everything that the version `new` uses and the version `old` does not, sorted.
+    fn walk(&mut self, partition_id: u64, old: Snapshot, new: Snapshot) -> Result<Sorted, Failure> {
+        let most = self.most;
+        let mut sorter = self.known(partition_id)?.sorter(most)?;
+        let note = |block: BlockKey, len| sorter.push((block.as_u128(), length(len)));
+        let walked = self.tree.links_at(old, new, note);
+        let sorted = sorter.finish()?;
+        walked?;
+        Ok(sorted)
+    }
+
+    /// Forgets the partition, and starts it again at its oldest version, `cut`.
+    fn start_at_cut(&mut self, partition_id: u64, name: &str, cut: u64) -> Result<(), Failure> {
+        self.forget(partition_id)?;
+        let entry = self.entry(name, cut)?;
+        let at = Position {
+            version: cut,
+            changes: 1,
+            time: entry.time,
+            ..Position::default().after(&entry)
+        };
+        let used = self.walk(partition_id, Snapshot::at(None), root_of(at))?;
+        self.settle(partition_id, name, Some((at, used)))?;
+        Ok(())
+    }
+
+    /// Where the version `cut` stands, which has been looked at.
+    fn position_of(
+        &mut self,
+        partition_id: u64,
+        name: &str,
+        cut: u64,
+    ) -> Result<Position, Failure> {
+        let p = self.known(partition_id)?;
+        let mut at = p.end_at(cut).unwrap_or_else(|| p.end_before(cut));
+        // Another sweeper may have moved the cut to where no period of this one ends.
+        while at.version < cut && at.through < cut {
+            let entry = self.entry(name, at.through + 1)?;
+            at = at.after(&entry);
+        }
+        at.version = cut;
+        Ok(at)
+    }
+
+    /// Leaves out what only the versions before the partition's cut use, and joins the files of
+    /// old periods.
+    fn rebase(&mut self, clock: &E, partition_id: u64, name: &str) -> Result<Sweep, Failure> {
+        let (head, bounds) = self.partitions.head_and_bounds(name)?;
+        let cut = bounds.cut;
+        let p = self.known(partition_id)?;
+        let mut base = None;
+        if p.base().version < cut && cut <= p.at.through {
+            let at = self.position_of(partition_id, name, cut)?;
+            let used = self.walk(partition_id, Snapshot::at(None), root_of(at))?;
+            base = Some((at, used));
+        }
+        let dropped = self.settle(partition_id, name, base)?;
+        let now = clock.now();
+        let p = self.known(partition_id)?;
+        p.join_periods(now)?;
+        let marked = marked(p, head.index, cut);
+        Ok(Sweep::Rebased { marked, dropped })
     }
 
     /// Writes out the partitions with the most links in memory, until all are within the
@@ -378,48 +353,26 @@ impl<E: Endpoint> Marker<E> {
         Ok(())
     }
 
-    fn used(&mut self, partition_id: u64, from: u128) -> Result<Sweep, Failure> {
-        let mut links = self.known(partition_id)?.links(from)?;
-        let used = links.by_ref().take(USED_PER_PIECE);
+    fn used(&mut self, partition_id: u64, from: u128, to: u128) -> Result<Sweep, Failure> {
+        let p = self.known(partition_id)?;
+        if !p.settled {
+            return Err(Failure::Unsettled);
+        }
+        let line = p.at.line;
+        let past = |link: &io::Result<Link>| link.as_ref().is_ok_and(|&(id, _)| id >= to);
+        let used = p.links(from, to).take_while(|link| !past(link));
+        let used = used.take(USED_PER_PIECE);
         let used = used.collect::<io::Result<Vec<Link>>>()?;
         let done = used.len() < USED_PER_PIECE;
-        Ok(Sweep::Used { used, done })
+        Ok(Sweep::Used { used, line, done })
     }
 
     /// Walks the version looked at last, whole, and looks for a block of it that is not
     /// among the links.
     fn check(&mut self, partition_id: u64) -> Result<Sweep, Failure> {
-        let most = self.most;
-        self.known(partition_id)?;
-        let p = self.known.get_mut(&partition_id).expect("opened above");
-        let (at, dir) = (p.at, p.dir.clone());
-        let mut files: Vec<LinkFile> = Vec::new();
-        let mut memory: Vec<Link> = Vec::new();
-        let mut failed = None;
-        let note = |block: BlockKey, len| {
-            memory.push((block.as_u128(), length(len)));
-            if memory.len() >= most && failed.is_none() {
-                memory.sort_unstable();
-                let path = dir.join(format!("{}.check", files.len()));
-                let links = memory.iter().map(|&link| Ok(link));
-                match LinkFile::write(path, 0, at, links) {
-                    Ok(file) => files.push(file),
-                    Err(err) => failed = Some(err),
-                }
-                memory.clear();
-            }
-        };
-        let walked = self.tree.links_at(Snapshot::at(None), root_of(at), note);
-        memory.sort_unstable();
-        let found = match (walked, failed) {
-            (Err(err), _) => Err(err.into()),
-            (_, Some(err)) => Err(err.into()),
-            _ => compare(p, &files, &memory).map_err(Failure::from),
-        };
-        for file in files {
-            std::fs::remove_file(file.path)?;
-        }
-        let (missing, bytes) = found?;
+        let at = self.known(partition_id)?.at;
+        let used = self.walk(partition_id, Snapshot::at(None), root_of(at))?;
+        let (missing, bytes) = compare(self.known(partition_id)?, &used)?;
         Ok(Sweep::Checked(Checked {
             version: at.version,
             missing,
@@ -428,18 +381,28 @@ impl<E: Endpoint> Marker<E> {
     }
 }
 
-/// The first block of a walk, given as `files` and `memory`, that is no link of `p`, and the
-/// bytes of all of them.
-fn compare(
-    p: &mut Partition,
-    files: &[LinkFile],
-    memory: &[Link],
-) -> io::Result<(Option<u128>, u64)> {
-    let mut links = p.links(0)?;
+/// How far the partition has been looked at. Its log ends at `head` and holds `cut`.
+fn marked(p: &Partition, head: u64, cut: u64) -> Marked {
+    Marked {
+        through: p.at.through,
+        head,
+        version: p.at.version,
+        line: p.at.line,
+        cut,
+        base: p.base().version,
+        since: p.base().time,
+        versions: p.versions(),
+        snapshots: p.snapshots(),
+    }
+}
+
+/// The first allocation of `used` that is not noted for `p`, and the bytes of all of them.
+fn compare(p: &mut Partition, used: &Sorted) -> io::Result<(Option<u128>, u64)> {
+    let mut links = p.links(0, u128::MAX);
     let mut link = links.next().transpose()?;
     let mut missing = None;
     let mut bytes = 0;
-    for used in Merged::new(files, memory, 0)? {
+    for used in used.links() {
         let (id, len) = used?;
         bytes += u64::from(len) + chunk::PER_ALLOCATION;
         while link.is_some_and(|(noted, _)| noted < id) {
@@ -459,17 +422,4 @@ fn is_damage(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
     )
-}
-
-/// Removes the files of links in `dir`, and nothing else that may be there.
-fn remove_links(dir: &Path) {
-    let Ok(listed) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for path in listed.flatten().map(|entry| entry.path()) {
-        let extension = path.extension().and_then(|e| e.to_str());
-        if matches!(extension, Some("links" | "piece" | "check" | "tmp")) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }

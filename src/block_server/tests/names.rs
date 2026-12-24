@@ -1,6 +1,6 @@
 //! The server's directory synced wherever it goes on to rely on a name
-//! (`docs/directory-sync-plan.md`): after a new block, a block a freeze makes, a build
-//! and a copy, and as it opens.
+//! (`docs/directory-sync-plan.md`): after a new block, a block a freeze makes, a build,
+//! a copy and a rewrite, and as it opens.
 
 use super::support::{
     CLIENT, LOOKUP, id, new_block, plant_sealed, read, server, write, write_message, written,
@@ -9,6 +9,7 @@ use crate::block_server::*;
 use crate::test_support::names::pending;
 use crate::test_support::{NoHost, TempDir, failing_syncs};
 use crate::wire::NO_GROUP;
+use crate::wire::runs::{pieces, runs_from_ids};
 
 type Inline = BlockServer<NoHost>;
 
@@ -28,25 +29,27 @@ fn hand(s: &mut Inline, from: NodeId, message: Message) -> Vec<Message> {
     out.take().into_iter().map(|m| m.message).collect()
 }
 
-/// The four steps that rely on a name, each with the message that takes it.
+/// The five steps that rely on a name, each with the message that takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Relies {
     NewBlock,
     Freeze,
     Build,
     Copy,
+    Rewrite,
 }
 
-const ALL: [Relies; 4] = [
+const ALL: [Relies; 5] = [
     Relies::NewBlock,
     Relies::Freeze,
     Relies::Build,
     Relies::Copy,
+    Relies::Rewrite,
 ];
 
 /// Brings a server to just before `step` on block 1, and returns the message that takes
 /// the step and who sends it. For a build and a copy the server holds the block open,
-/// with one allocation.
+/// with one allocation, and for a rewrite it holds the same block sealed.
 fn ready(s: &mut Inline, step: Relies, source: &TempDir) -> (NodeId, Message) {
     if matches!(step, Relies::Build | Relies::Copy) {
         new_block(s, 1);
@@ -74,6 +77,26 @@ fn ready(s: &mut Inline, step: Relies, source: &TempDir) -> (NodeId, Message) {
                 piece,
             };
             (LOOKUP, build)
+        }
+        Relies::Rewrite => {
+            let (from, build) = ready(s, Relies::Build, source);
+            let built = hand(s, from, build);
+            let [
+                Message::Built {
+                    length, checksum, ..
+                },
+            ] = built[..]
+            else {
+                panic!("not built: {built:?}");
+            };
+            let keep = pieces(&runs_from_ids([id(1, 0, 0).local()])).remove(0);
+            let rewrite = Message::Rewrite {
+                block_id: 1,
+                length,
+                checksum,
+                keep,
+            };
+            (LOOKUP, rewrite)
         }
         Relies::Copy => {
             let bytes = plant_sealed(source.path(), 1);
@@ -113,6 +136,7 @@ fn answered(step: Relies, out: &[Message]) -> bool {
         Relies::Freeze => matches!(m, Message::Frozen { .. }),
         Relies::Build => matches!(m, Message::Built { .. }),
         Relies::Copy => matches!(m, Message::Fetched { .. }),
+        Relies::Rewrite => matches!(m, Message::RewriteEnded { .. }),
     })
 }
 
@@ -125,7 +149,7 @@ fn every_name_is_durable_when_the_handler_that_relies_on_it_returns() {
         let out = hand(&mut s, from, message);
         assert!(answered(step, &out), "{step:?}: {out:?}");
         assert_eq!(pending(dir.path()), Vec::<PathBuf>::new(), "{step:?}");
-        if matches!(step, Relies::Build | Relies::Copy) {
+        if !matches!(step, Relies::NewBlock | Relies::Freeze) {
             assert_eq!(s.sealed_blocks(), vec![1]);
             assert!(!s.open_path(1).exists(), "{step:?}");
         }
@@ -146,7 +170,8 @@ fn a_directory_sync_that_fails_answers_nothing_deletes_nothing_and_stops_the_ser
         let out = hand(&mut s, from, message);
         failing_syncs::heal(dir.path());
         assert!(out.is_empty(), "{step:?}: {out:?}");
-        assert!(s.open_path(1).exists(), "{step:?}");
+        // A rewrite replaces a sealed file, and there was no open one.
+        assert_eq!(s.open_path(1).exists(), step != Relies::Rewrite, "{step:?}");
         // The sync would succeed now, and is not trusted to: no other name is relied on.
         assert!(
             hand(
@@ -165,7 +190,9 @@ fn a_directory_sync_that_fails_answers_nothing_deletes_nothing_and_stops_the_ser
         let mut s = server(dir.path());
         assert_eq!(pending(dir.path()), Vec::<PathBuf>::new(), "{step:?}");
         match step {
-            Relies::Build => assert_eq!(read(&mut s, id(1, 0, 0)), Some(b"held".to_vec())),
+            Relies::Build | Relies::Rewrite => {
+                assert_eq!(read(&mut s, id(1, 0, 0)), Some(b"held".to_vec()))
+            }
             Relies::Copy => assert_eq!(read(&mut s, id(1, 0, 0)), Some(vec![1; 30])),
             Relies::NewBlock | Relies::Freeze => assert_eq!(s.open_blocks(), vec![1, 2]),
         }

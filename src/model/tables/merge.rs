@@ -183,13 +183,13 @@ impl Rejection {
 }
 
 /// Whether a rejected commit of this model is worth running again from the new head:
-/// a serialization failure, `BaseTooOld` and `Stale` are; a constraint violation, a
+/// a serialization failure, `BaseTooOld`, `Expired` and `Stale` are; a constraint violation, a
 /// conflict whose detail does not read, and the rest are not. The model library's
 /// [`worth_another_attempt`](crate::model::worth_another_attempt) takes every
 /// conflict as worth it, so a commit loop on this model uses this one.
 pub fn worth_another_attempt(reason: &CommitRejection) -> bool {
     match reason {
-        CommitRejection::Stale | CommitRejection::BaseTooOld => true,
+        CommitRejection::Stale | CommitRejection::BaseTooOld | CommitRejection::Expired => true,
         CommitRejection::Conflict(detail) => matches!(
             Rejection::decode(detail),
             Some(Rejection::Serialization { .. })

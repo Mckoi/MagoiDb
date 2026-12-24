@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 
+use crate::block_store::BlockStoreError;
 use crate::btree::BTreeError;
 use crate::partition::{CommitError, CommitRejection, Head, PartitionError, PendingCommit};
 
@@ -27,6 +28,11 @@ pub enum Error {
     Partition(PartitionError),
     /// The commit was not added. Its changes are lost: start again from `head`.
     Rejected { reason: CommitRejection, head: Head },
+    /// [`Tx::adopt`](super::Tx::adopt) was given an upload whose stored bytes may be
+    /// deleted already, because it was begun longer ago than uncommitted work is protected
+    /// for ([`ReclaimConfig::unfinished_for`](super::ReclaimConfig::unfinished_for)). A new
+    /// attempt with the same upload fails too: upload the bytes again.
+    UploadExpired,
     /// No answer in time: the commit may or may not have been added.
     InDoubt(PendingCommit),
     /// Starting a system failed, or an [`io::Error`] that wraps no `Error` of this
@@ -47,6 +53,10 @@ impl fmt::Display for Error {
             Error::Rejected { reason, head } => {
                 write!(f, "commit rejected ({reason:?}), head {}", head.index)
             }
+            Error::UploadExpired => write!(
+                f,
+                "the upload is too old to be stored, and its bytes must be uploaded again"
+            ),
             Error::InDoubt(_) => write!(f, "the commit's outcome is not known"),
             Error::Io(err) => write!(f, "{err}"),
             Error::Model(err) => write!(f, "{err}"),
@@ -68,7 +78,12 @@ impl std::error::Error for Error {
 
 impl From<BTreeError> for Error {
     fn from(err: BTreeError) -> Self {
-        Error::Tree(err)
+        match err {
+            BTreeError::Store(BlockStoreError::Reclaimed(_)) => {
+                Error::Partition(PartitionError::Reclaimed)
+            }
+            err => Error::Tree(err),
+        }
     }
 }
 

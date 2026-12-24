@@ -145,6 +145,17 @@ pub(crate) fn sim_lookup_config() -> LookupConfig {
     }
 }
 
+/// `config` with lines that move within seconds. A block is sealed after a second, and what
+/// was written to it can be committed for three seconds more.
+pub(crate) fn with_quick_lines(config: LookupConfig) -> LookupConfig {
+    LookupConfig {
+        max_open_age: Duration::from_secs(1),
+        unfinished_for: Some(Duration::from_secs(3)),
+        line_every: Duration::from_secs(1),
+        ..config
+    }
+}
+
 /// [`sim_lookup_config`] for the single shape, as [`LocalConfig::single`] makes it:
 /// one copy of each block, one member for each partition, and a heartbeat timeout out
 /// of reach, so that no server is ever taken as lost.
@@ -546,6 +557,21 @@ pub(crate) fn client_cluster_shaped(
 
 pub(crate) fn client_cluster(name: &str) -> SimCluster {
     client_cluster_with(name, |_| {})
+}
+
+/// [`client_cluster`] with the lines of [`with_quick_lines`], for tests of work that has
+/// become too old to commit.
+pub(crate) fn client_cluster_with_lines(name: &str) -> SimCluster {
+    let lookup = with_quick_lines(sim_lookup_config());
+    let sim = SimConfig::default();
+    let mut c = SimCluster::new(name, sim, 3, tiny_server_config(), lookup);
+    c.add_partition_servers(3);
+    c
+}
+
+/// Runs the network until every block written so far is below its partition's line.
+pub(crate) fn outlive_the_line(c: &SimCluster) {
+    c.network.run_for(Duration::from_secs(10));
 }
 
 /// A partition of type `kind` with [`client_caps`], created and found.

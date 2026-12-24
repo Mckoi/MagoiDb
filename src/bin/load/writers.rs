@@ -10,9 +10,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use magoidb::engine::{self, Engine, LocalConfig, TreeCaps};
+use magoidb::engine::{self, Engine, LocalConfig, LocalConnector, TreeCaps};
 use magoidb::model::named::Named;
-use magoidb::model::tables::{self, Collations, Db, Index, TableDef, Tables};
+use magoidb::model::tables::{self, Collations, Db, Index, Table, TableDef, Tables};
 use magoidb::partition::Registry;
 
 use crate::Result;
@@ -99,39 +99,7 @@ fn run(
         let merged = Arc::new(AtomicU64::new(0));
         let refused = Arc::new(AtomicU64::new(0));
         let ops: Vec<Op> = (0..clients)
-            .map(|c| {
-                let (db, table) = (db.clone(), table.clone());
-                let (next, merged, refused) = (next.clone(), merged.clone(), refused.clone());
-                let mut rng = Rng::new(n ^ ((c as u64) << 32));
-                let op: Op = Box::new(move || {
-                    let mut tx = db.begin().map_err(|e| e.to_string())?;
-                    let base = tx.base();
-                    if rng.below(2) == 0 {
-                        let id = 1 + rng.below(n);
-                        let t = row(rng.next())[2].clone();
-                        tx.update(&table, id, &[("t", t)])
-                            .map_err(|e| e.to_string())?;
-                    } else {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        tx.insert(&table, &row(i)).map_err(|e| e.to_string())?;
-                    }
-                    match tx.commit() {
-                        Ok(head) => {
-                            if head.index > base.index + 1 {
-                                merged.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(engine::Error::Rejected { reason, .. })
-                            if tables::worth_another_attempt(&reason) =>
-                        {
-                            refused.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(err) => return Err(format!("commit: {err}")),
-                    }
-                    Ok(true)
-                });
-                op
-            })
+            .map(|c| writer(&db, &table, n, c, &next, &merged, &refused))
             .collect();
         let (samples, elapsed) = timed(ops, duration, || {
             merged.store(0, Ordering::Relaxed);
@@ -147,4 +115,47 @@ fn run(
         );
     }
     Ok(())
+}
+
+/// Writer number `c` on a table that began with `rows` rows: each call commits one change,
+/// an update of one of those rows or a row inserted with the number `next`.
+pub(crate) fn writer(
+    db: &Db<LocalConnector>,
+    table: &Table,
+    rows: u64,
+    c: usize,
+    next: &Arc<AtomicU64>,
+    merged: &Arc<AtomicU64>,
+    refused: &Arc<AtomicU64>,
+) -> Op {
+    let (db, table) = (db.clone(), table.clone());
+    let (next, merged, refused) = (next.clone(), merged.clone(), refused.clone());
+    let mut rng = Rng::new(rows ^ ((c as u64) << 32));
+    Box::new(move || {
+        let mut tx = db.begin().map_err(|e| e.to_string())?;
+        let base = tx.base();
+        if rng.below(2) == 0 {
+            let id = 1 + rng.below(rows);
+            let t = row(rng.next())[2].clone();
+            tx.update(&table, id, &[("t", t)])
+                .map_err(|e| e.to_string())?;
+        } else {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            tx.insert(&table, &row(i)).map_err(|e| e.to_string())?;
+        }
+        match tx.commit() {
+            Ok(head) => {
+                if head.index > base.index + 1 {
+                    merged.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(engine::Error::Rejected { reason, .. })
+                if tables::worth_another_attempt(&reason) =>
+            {
+                refused.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => return Err(format!("commit: {err}")),
+        }
+        Ok(true)
+    })
 }

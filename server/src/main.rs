@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use magoidb::engine::{self, Engine, LocalConfig, shape_of};
+use magoidb::engine::{self, Engine, LocalConfig, RetentionChange, Snapshots, shape_of};
 use magoidb::model;
 use magoidb_server::client::{Client, Error, Tls};
 use magoidb_server::protocol::{Answer, Code, Request};
@@ -54,6 +54,15 @@ Admin commands:
                             Flags: --admin, --disabled, --keep-password
   drop-profile NAME         Delete a profile
   create-database NAME      Create a database
+  space                     Show what the stored bytes are used for
+  retention [FLAGS]         Show how long old versions are kept. With a new
+                            window or number, show what the change would drop.
+                            Flags: --database NAME (default: all, and those
+                            created later), --versions 90d|36h|forever,
+                            --at-least N, --snapshots 1d:180d:10|none (which
+                            versions older than that are kept: one a day, for
+                            180 days, 10 at least), --yes (make the change;
+                            the versions it drops are gone for good)
   stop                      Gracefully shut down the server (waits up to 10s
                             for open transactions)";
 
@@ -89,6 +98,12 @@ enum Ask {
     },
     DropProfile(String),
     CreateDatabase(String),
+    Space,
+    Retention {
+        database: Option<String>,
+        change: RetentionChange,
+        yes: bool,
+    },
     Stop,
 }
 
@@ -154,7 +169,15 @@ fn parse(args: Vec<String>) -> Result<Command, String> {
         }
         Some("admin") => {
             args.next();
-            let mut args = Arguments::of(args, &["--as", "--ca"])?;
+            let valued = [
+                "--as",
+                "--ca",
+                "--database",
+                "--versions",
+                "--at-least",
+                "--snapshots",
+            ];
+            let mut args = Arguments::of(args, &valued)?;
             let profile = args.value("--as").ok_or("--as NAME says who asks")?;
             let ca = args.value("--ca").map(PathBuf::from);
             if args.alone.len() < 2 {
@@ -184,6 +207,33 @@ fn parse(args: Vec<String>) -> Result<Command, String> {
                 "create-database" => {
                     let [name] = args.end()?;
                     Ask::CreateDatabase(name)
+                }
+                "space" => {
+                    let [] = args.end()?;
+                    Ask::Space
+                }
+                "retention" => {
+                    let database = args.value("--database");
+                    let versions = args.value("--versions").map(|v| v.parse()).transpose()?;
+                    let at_least = args.value("--at-least");
+                    let number = |v: String| v.parse().map_err(|_| format!("bad --at-least {v}"));
+                    let change = RetentionChange {
+                        versions,
+                        at_least: at_least.map(number).transpose()?,
+                        snapshots: (args.value("--snapshots"))
+                            .map(|rule| Snapshots::or_none(&rule))
+                            .transpose()?,
+                    };
+                    let yes = args.flag("--yes");
+                    if yes && change.is_empty() {
+                        return Err("--yes needs --versions, --at-least or --snapshots".to_string());
+                    }
+                    let [] = args.end()?;
+                    Ask::Retention {
+                        database,
+                        change,
+                        yes,
+                    }
                 }
                 "stop" => {
                     let [] = args.end()?;
@@ -361,6 +411,22 @@ fn admin(address: &str, profile: &str, ca: Option<&Path>, ask: Ask) -> Failed {
         },
         Ask::DropProfile(name) => Request::DropProfile { name },
         Ask::CreateDatabase(name) => Request::CreateDatabase { name },
+        Ask::Space => {
+            println!("{}", doing("asking", client.space())?);
+            return Ok(());
+        }
+        Ask::Retention {
+            database,
+            change,
+            yes,
+        } => {
+            let report = client.retention(database.as_deref(), change, yes);
+            println!("{}", doing("asking", report)?);
+            if !yes && !change.is_empty() {
+                println!("Nothing was changed. Give --yes to make the change.");
+            }
+            return Ok(());
+        }
         Ask::Stop => {
             doing("asking", client.ask(0, &Request::Stop))?;
             // It says when it closes the connection, the last thing it does but for its files.
@@ -410,6 +476,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use magoidb::engine::Keep;
+
     use super::*;
 
     fn parsed(line: &str) -> Result<Command, String> {
@@ -450,6 +520,23 @@ mod tests {
         };
         let line = "admin host:1 --as ann --ca ca.pem put-profile bob --admin --disabled";
         assert_eq!(parsed(line), Ok(asked));
+        let asked = Command::Admin {
+            address: "host:1".into(),
+            profile: "ann".into(),
+            ca: None,
+            ask: Ask::Retention {
+                database: Some("shop".into()),
+                change: RetentionChange {
+                    versions: Some(Keep::For(Duration::from_secs(90 * 24 * 3600))),
+                    at_least: Some(5),
+                    snapshots: Some(None),
+                },
+                yes: true,
+            },
+        };
+        let line = "admin host:1 --as ann retention --database shop --versions 90d --at-least 5 \
+                    --snapshots none --yes";
+        assert_eq!(parsed(line), Ok(asked));
         for refused in [
             "",
             "data --cert c.pem",
@@ -463,6 +550,11 @@ mod tests {
             "admin host:1 --as ann nope",
             "admin host:1 --as ann stop now",
             "admin host:1 --as ann drop-profile bob --admin",
+            "admin host:1 --as ann stop --versions 9d",
+            "admin host:1 --as ann retention --yes",
+            "admin host:1 --as ann retention --versions 9",
+            "admin host:1 --as ann retention --snapshots 9",
+            "admin host:1 --as ann retention shop",
         ] {
             assert!(parsed(refused).is_err(), "{refused}");
         }

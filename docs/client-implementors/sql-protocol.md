@@ -114,6 +114,8 @@ All multi-byte integers are **little-endian**.
 | 34 | `DropProfile` | `name: text` | `Ok` |
 | 35 | `ListProfiles` | *(empty)* | `Profiles` |
 | 36 | `Stop` | *(empty)* | `Ok`, followed by unsolicited `Goodbye` once the server stops |
+| 37 | `GetSpace` | *(empty)* | `Space` |
+| 38 | `Retention` | `has_database: flag`, `[database: text if has_database == 1]`, `has_versions: flag`, `[versions: u64 if has_versions == 1]`, `has_at_least: flag`, `[at_least: u64 if has_at_least == 1]`, `has_snapshots: flag`, `[snapshots if has_snapshots == 1]`, `apply: flag` | `Retentions` |
 
 Messages with kind **32 and above** are administrative commands.
 
@@ -141,6 +143,26 @@ Any request may receive an `Error` response instead of its normal response; `Err
 - A transaction that remains open with no requests for **5 minutes** (the `idle_transaction` limit in `Welcome`) is aborted by the server, which sends an unsolicited `Ended` message with code `Idle` (`508`).
 
 ---
+
+#### `Retention` and `GetSpace`
+
+A database keeps its old versions until an administrator sets a time for them. `Retention` shows or changes that time, and says which older versions are kept as snapshots.
+
+- `versions` is how long old versions are kept, in milliseconds. `0xFFFF_FFFF_FFFF_FFFF` (`u64::MAX`) means forever.
+- `at_least` is how many versions stay, however old they are.
+- `snapshots` is `is_some: flag`, `[every: u64, keep: u64, at_least: u64 if is_some == 1]`. With `is_some = 0` no snapshots are kept, and those there are go.
+  - A snapshot is the version that was the newest at a multiple of `every` milliseconds since 1970-01-01 UTC. With 86,400,000 that is each midnight.
+  - `keep` is how long a snapshot is kept, in milliseconds or `u64::MAX`, and `at_least` how many stay however old they are.
+  - While `versions` is `u64::MAX`, every version is kept. No snapshot is added then, and none is dropped.
+- A field that is left out keeps its present setting.
+- Without `database`, the request is for every database and for those created later.
+- With `apply = 0` nothing is changed, and the answer says what the change would do. With `apply = 1` the change is made. Versions that fall out of a shorter time are dropped within minutes, for good.
+- A time shorter than a transaction may take fails with `WindowTooShort` (`207`), and nothing is changed. The limit is **24 hours** by default.
+- Snapshots less than an hour apart fail with `SnapshotsTooClose` (`208`), and nothing is changed.
+
+`GetSpace` reports what the server's stored bytes are used for, as the server last found it. The lists are empty until the server's first look, about a minute after it starts.
+
+Both answers also list `_server`, the database in which the server keeps its profiles.
 
 ## 4. Value Encoding
 
@@ -181,6 +203,8 @@ Every value is encoded as a 1-byte `tag` followed by a type-specific payload:
 | 140 | `Error` | `Failure` (terminal error for a request) |
 | 141 | `Ended` | `Failure` (unsolicited, `request = 0`: server terminated the transaction in `transaction`) |
 | 142 | `Goodbye` | `Failure` (unsolicited, `request = 0`, `transaction = 0`: server is closing the connection) |
+| 143 | `Space` | `groups: list<group>`, `databases: list<database>` (see below) |
+| 144 | `Retentions` | `databases: list<(name: text, retention, kept_from: u64, since: u64, kept: u64, dropped: u64, kept_snapshots)>`, `has_later: flag`, `[later: retention if has_later == 1]` |
 
 **`Welcome` fields:**
 - `version`: Protocol version (`1`).
@@ -201,6 +225,16 @@ For both times, `0xFFFF_FFFF` (`u32::MAX`) means no limit that matters.
 **`Columns` type codes:** `0` = untyped expression, `1` = `INTEGER`, `2` = `REAL`, `3` = `TEXT`, `4` = `BLOB`, `5` = `BOOLEAN`.
 
 **`Rows` validation:** If `rows > 0`, `columns` must be non-zero.
+
+**`Retentions` and `Space`:** A `retention` is `versions: u64`, `at_least: u64`, `snapshots`, as in the `Retention` request. `kept_snapshots` is `count: u64`, `oldest: u64`, `since: u64`: how many snapshots are kept from before `kept_from`, and the commit index and time of the oldest. All three are `0` if there are none. Times are milliseconds since 1970-01-01 UTC, and sizes are bytes of one copy of the data.
+
+- In `Retentions`, `kept_from` is the commit index of the oldest version that is kept, or `0` if none has been dropped. `since` is when that version was committed, or `0` if `kept_from` is `0`. The two are the same in `Space`. `kept` and `dropped` count versions that changed something, and `kept` leaves out the snapshots. `later` is the retention of databases created later. It is present if the request named no database.
+- A `group` in `Space` is a set of databases that share storage: `group: u32`, `protected_from: u64`, `live: u64`, `old: u64`, `unfinished: u64`, `dead: u64`, `given_back: u64`, `has_looked_at: flag`, `[looked_at: u64]`, `has_held_by: flag`, `[held_by: text]`, `has_stopped: flag`, `[stopped: text]`.
+  - `live` is used by the newest versions, and `old` by older versions alone.
+  - `unfinished` is used by no version, but perhaps by transactions and uploads that are still open. The storage blocks from the number `protected_from` on may hold such data.
+  - `dead` is used by nothing, and `given_back` is what has been given back so far.
+  - `held_by` says what keeps the server from giving space back now. `stopped` names a fault after which the server gives none back until an operator restarts the group.
+- A `database` in `Space` is `name: text`, `group: u32`, `log: u64`, `looked_at: u64`, `live: u64`, `retention`, `kept_from: u64`, `since: u64`, `kept: u64`, `kept_snapshots`. `log` is how many entries the database's log has, and `looked_at` how many of them the server has looked at.
 
 ### Failure Payload
 
@@ -254,6 +288,8 @@ Batch (req=1, tx=1)
 | --- | --- | --- |
 | `Committed` | Transaction is durably stored and visible to all clients. | — |
 | `Conflict` (`400`) | A concurrent commit modified data this transaction relied on. Nothing was committed. | **Yes** |
+| `Expired` (`406`) | This transaction, or an upload it stored, wrote some of its data longer ago than the server protects uncommitted data (at least **24 hours** by default). Nothing was committed. | **Yes** |
+| `Reclaimed` (`341`) | The version this transaction read is not kept any more. Nothing was committed. | **Yes** |
 | `UniqueViolation` (`401`) | A concurrent commit inserted a conflicting unique key. Nothing was committed. | No |
 | `CommitRefused` (`402`), `CommitFailed` (`404`) | Nothing was committed, and re-running the same transaction would fail identically. | No |
 | `Unavailable` (`600`) | Underlying storage was temporarily unreachable. Nothing was committed. | **Yes** |
@@ -293,6 +329,7 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 - **Failed uploads:** If the server responds to `Upload` with `Error`, any already-sent `Data` or `Finish` frames for that upload are ignored and the `request` ID becomes free for reuse.
 - **Flow control:** The server advertises an `ahead` window in `Welcome` (default 1 MiB). At any time, total bytes sent across `Data` frames must not exceed `taken + ahead`, where `taken` starts at `0` and updates with each `More` response. Exceeding this window closes the connection with `TooFarAhead` (`511`).
 - **Using uploads in SQL:** A completed upload can be passed as an `Upload` parameter (tag `7`) to any transaction on the same database, and may be reused multiple times (for example, when retrying a transaction after `Conflict` without re-uploading the bytes). Uploads are accepted only as whole column values in an `INSERT ... VALUES` or `UPDATE ... SET` targeting a non-indexed `BLOB` column. Using an upload anywhere else fails with `Invalid` (`302`) or `BadUpload` (`338`), because it would require loading the value into memory.
+- **Age limit:** An upload can be stored for at least **24 hours** after it began (by default). After that, a statement that stores it fails with `UploadExpired` (`340`), without the `retry` flag, because the same upload would fail every time. `Discard` it and upload the bytes again. If it reaches that age between the statement and the `Commit`, the commit fails with `Expired` (`406`), and the transaction run again then gets `UploadExpired`.
 - **Limits and timeouts:** Up to **4** uploads (the `uploads` limit in `Welcome`) may be active concurrently on a single connection. Each also counts as an open transaction toward `server_transactions` while it runs. An upload that receives no data for **5 minutes** (`idle_transaction`) is aborted by the server.
 - **Large upload commit impact:** Uploads have no hard size limit by default (`upload = u64::MAX` in `Welcome`). However, committing a transaction that stores a large upload blocks concurrent commits on that database during merge (roughly 5 seconds for 16 GiB on a small server), and merges time out after 30 seconds. Beyond roughly 60 GiB, a commit that contends with another commit may remain `InDoubt` regardless of how many times it is resumed.
 
@@ -329,6 +366,8 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 | 204 | `NoProfile` | Referenced profile does not exist. |
 | 205 | `BadName` | Invalid database name, profile name, or password. |
 | 206 | `LastAdministrator` | `PutProfile` or `DropProfile` would leave no enabled administrator. Nothing was changed. |
+| 207 | `WindowTooShort` | `Retention` asks for old versions to be kept for less time than a transaction may take. Nothing was changed. |
+| 208 | `SnapshotsTooClose` | `Retention` asks for snapshots less than an hour apart. Nothing was changed. |
 
 ### 3xx — SQL Statements and Constraints
 
@@ -361,6 +400,8 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 | 337 | `BadDefinition` | Invalid table or index definition. |
 | 338 | `BadUpload` | Upload parameter used where streaming storage is not allowed. |
 | 339 | `ValueTooLong` | Indexed value exceeds the maximum allowed size (64 MiB). |
+| 340 | `UploadExpired` | The upload is too old to be stored (Section 7). The transaction stays open. Upload the bytes again. |
+| 341 | `Reclaimed` | The version of the database that the transaction reads is not kept any more, because the transaction has been open for longer than old versions are kept. Roll back and retry from `Begin`. |
 
 ### 4xx — Commits (see Section 6)
 
@@ -372,6 +413,7 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 | 403 | `InDoubt` | Commit outcome is unknown; poll with `Resume`. |
 | 404 | `CommitFailed` | Commit failed permanently. |
 | 405 | `StatementFailed` | `Commit` had `unless_failed = 1` and an earlier statement had failed; rolled back. |
+| 406 | `Expired` | The transaction, or an upload it stored, wrote its data too long ago. |
 
 ### 5xx — Limits and Lifecycle
 

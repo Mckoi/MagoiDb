@@ -8,14 +8,15 @@ MagoiDB separates storage from semantics: partitions store variable-length byte 
 
 The core crate (`magoidb`) and SQL parser (`sqlparse`) have **zero external dependencies**. An optional TCP SQL server and client bindings live as standalone extras alongside the core workspace.
 
-> **Warning — Experimental (use at your own risk):** This project is built for exploration and learning, not production use. Storage formats and wire protocols change in place with no backward compatibility, all services currently run in a single process on one disk, and space reclamation (garbage collection of historical versions) is not yet implemented.
+> **Warning — Experimental (use at your own risk):** This project is built for exploration and learning, not production use. Storage formats and wire protocols change in place with no backward compatibility, and all services currently run in a single process on one disk.
 
 ---
 
 ## Features
 
 ### Immutable Storage & Copy-on-Write Record B\*-Tree (`magoidb::engine`, `magoidb::btree`, `magoidb::block_store`)
-- **No in-place mutation**: Every write produces new immutable blocks and a new copy-on-write B\*-tree root. Previous roots remain valid indefinitely, making historical snapshots (`view_at`) free and lock-free without blocking writers.
+- **No in-place mutation**: Every write produces new immutable blocks and a new copy-on-write B\*-tree root. Earlier versions stay readable (`view_at`), without locks and without blocking writers, for as long as they are kept. By default that is for ever.
+- **Space reclamation and retention**: A background thread gives back the space of data that no version uses. A partition can also be told to keep its versions for a set time only, and to keep one a day, say, for longer (`admin retention`).
 - **File-like sparse byte records**: 128-bit `RecordKey`s address variable-length byte sequences supporting random reads, inserts, overwrites, deletes, explicit appends, sparse holes, persistent cursors, and O(1) subtree grafting for merges and streaming uploads.
 - **Bounded memory**: Lazy in-memory edits with partial flushes under memory pressure and cooperative cancellation (`StopFlag`).
 
@@ -301,7 +302,8 @@ npm run test:unit # protocol vector and unit tests only
 Beyond being an experimental system with no on-disk or wire backward compatibility yet:
 
 - **Single-process execution**: Although the services are designed for a distributed deployment, all services currently run on threads inside one process sharing one local disk.
-- **No space reclamation**: Old blocks and commit-log entries (`.old`) are kept indefinitely; historical snapshots stay readable, but disk usage only grows.
+- **History is kept by default**: Every version is kept until a retention is set, so disk usage grows with each commit. The commit log is never shortened: each commit leaves 69 bytes in its partition's `.old` file for good.
+- **No rollback**: Old versions can be read, but none can be made the current one again.
 - **SQL features not implemented**: Views, triggers, foreign keys, `CHECK` constraints, `CREATE TABLE ... DEFAULT`, auto-increment / generated keys, `ON CONFLICT` / `RETURNING`, `WITH` (CTEs), `INTERSECT` / `EXCEPT`, `FULL JOIN`, window functions, `CASE`, `||` / `%` operators (use `concat()` / `mod()`), and external (larger-than-memory) sorts or aggregations. See [docs/client/sql.md](docs/client/sql.md) (section 9) and [docs/remaining_work.md](docs/remaining_work.md) for the full list.
 
 ---

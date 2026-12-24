@@ -8,11 +8,11 @@ use crate::wire::TreeCaps;
 use crate::wire::runs::pieces;
 
 const SERVERS: [u64; 3] = [1, 2, 3];
-const MEMBERS: [NodeId; 3] = [NodeId(501), NodeId(502), NodeId(503)];
+pub(super) const MEMBERS: [NodeId; 3] = [NodeId(501), NodeId(502), NodeId(503)];
 
 /// Blocks are sealed at 10 s old, work is unfinished for 100 s, and a line is picked every
 /// 5 s. No server is ever lost.
-fn lined(dir: &Path) -> LookupService {
+pub(super) fn lined(dir: &Path) -> LookupService {
     let mut s = reopened(dir);
     register_servers(&mut s, SERVERS, 0);
     register_partition_servers(&mut s, &MEMBERS, 0);
@@ -20,7 +20,7 @@ fn lined(dir: &Path) -> LookupService {
 }
 
 /// The same service, to which no server has spoken yet.
-fn reopened(dir: &Path) -> LookupService {
+pub(super) fn reopened(dir: &Path) -> LookupService {
     let config = LookupConfig {
         open_pool_size: 1,
         groups: 2,
@@ -33,7 +33,7 @@ fn reopened(dir: &Path) -> LookupService {
     LookupService::open(dir, config).unwrap()
 }
 
-fn tick(s: &mut LookupService, seconds: u64) -> Vec<Outgoing> {
+pub(super) fn tick(s: &mut LookupService, seconds: u64) -> Vec<Outgoing> {
     let mut out = Outbox::new();
     s.tick(Time(seconds * 1000), &mut out);
     s.sync().unwrap();
@@ -71,7 +71,7 @@ fn frozen_after_seal(s: &mut LookupService, block_id: u64, seconds: u64) {
 }
 
 /// Creates a partition whose first member becomes its primary. Returns its id and group.
-fn partition(s: &mut LookupService, name: &str, seconds: u64) -> (u64, u32) {
+pub(super) fn partition(s: &mut LookupService, name: &str, seconds: u64) -> (u64, u32) {
     let now = seconds * 1000;
     let message = Message::CreatePartition {
         name: name.to_string(),
@@ -117,7 +117,7 @@ fn partition(s: &mut LookupService, name: &str, seconds: u64) -> (u64, u32) {
 }
 
 /// The `MoveLine` messages in `out`: partition and line.
-fn moves(out: &[Outgoing]) -> Vec<(u64, u64)> {
+pub(super) fn moves(out: &[Outgoing]) -> Vec<(u64, u64)> {
     (out.iter())
         .filter_map(|m| match m.message {
             Message::MoveLine {
@@ -242,7 +242,11 @@ fn a_line_is_sent_until_the_primary_has_it() {
     assert_eq!(moves(&tick(&mut s, 110)), [(one, a)]);
     assert_eq!(moves(&tick(&mut s, 110)), []);
     assert_eq!(moves(&tick(&mut s, 111)), [(one, a)]);
-    let moved = |partition_id, line| Message::LineMoved { partition_id, line };
+    let moved = |partition_id, line| Message::LineMoved {
+        partition_id,
+        line,
+        cut: 0,
+    };
     assert_eq!(
         call_from(&mut s, MEMBERS[0], moved(one, a - 1), 111_500),
         None
@@ -262,6 +266,34 @@ fn a_line_is_sent_until_the_primary_has_it() {
     drop(s);
     let mut s = reopened(dir.path());
     assert_eq!(moves(&tick(&mut s, 117)).len(), 3);
+}
+
+/// A group that nobody writes to gets no new line, however often one could be picked. Each line
+/// would add an entry to the log of every partition of the group.
+#[test]
+fn a_group_nobody_writes_to_gets_no_more_lines() {
+    let dir = TempDir::new("line_quiet");
+    let mut s = lined(dir.path());
+    let (one, _) = partition(&mut s, "one", 0);
+    let a = next(&mut s, 1, 0);
+    // An open block holds the next line back, and does not bring a new one either.
+    let _ = next(&mut s, 2, 0);
+    frozen_after_seal(&mut s, a, 10);
+    assert_eq!(moves(&tick(&mut s, 110)), [(one, a + 1)]);
+    let moved = Message::LineMoved {
+        partition_id: one,
+        line: a + 1,
+        cut: 0,
+    };
+    assert_eq!(call_from(&mut s, MEMBERS[0], moved, 111_000), None);
+    let journal = dir.path().join("lookup.journal");
+    let length = || std::fs::metadata(&journal).unwrap().len();
+    let before = length();
+    // The primary is taken for lost after 12 days, as it says nothing more.
+    for hour in 1..=10 * 24 {
+        assert_eq!(moves(&tick(&mut s, hour * 3600)), []);
+    }
+    assert_eq!((s.lines.of(1), length()), (a + 1, before));
 }
 
 /// With no `unfinished_for`, no line is picked.

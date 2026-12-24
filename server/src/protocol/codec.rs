@@ -1,5 +1,11 @@
 //! Messages to bytes and back, and what comes cut into frames.
 
+use std::time::Duration;
+
+use magoidb::engine::{
+    GroupSpace, Keep, PartitionRetention, PartitionSpace, Picked, Retention, RetentionChange,
+    RetentionReport, SnapshotSpan, Snapshots, Space, Time,
+};
 use magoidb::model::tables::{self, Type};
 
 use super::{
@@ -54,6 +60,8 @@ mod kind {
     pub const DROP_PROFILE: u8 = 34;
     pub const LIST_PROFILES: u8 = 35;
     pub const STOP: u8 = 36;
+    pub const GET_SPACE: u8 = 37;
+    pub const RETENTION: u8 = 38;
 
     pub const WELCOME: u8 = 128;
     pub const OK: u8 = 129;
@@ -70,6 +78,8 @@ mod kind {
     pub const ERROR: u8 = 140;
     pub const ENDED: u8 = 141;
     pub const GOODBYE: u8 = 142;
+    pub const SPACE: u8 = 143;
+    pub const RETENTIONS: u8 = 144;
 }
 
 /// A frame as it is written.
@@ -122,6 +132,71 @@ impl Out {
 
     fn text(&mut self, text: &str) {
         self.bytes(text.as_bytes());
+    }
+
+    /// A flag, and `item` if there is one.
+    fn option<T>(&mut self, item: Option<T>, write: impl FnOnce(&mut Self, T)) {
+        self.flag(item.is_some());
+        if let Some(item) = item {
+            write(self, item);
+        }
+    }
+
+    fn retention(&mut self, retention: Retention) {
+        self.u64(retention.versions.millis());
+        self.u64(retention.at_least);
+        self.option(retention.snapshots, Self::snapshots);
+    }
+
+    fn snapshots(&mut self, snapshots: Snapshots) {
+        self.u64(Keep::For(snapshots.every).millis());
+        self.u64(snapshots.keep.millis());
+        self.u64(snapshots.at_least);
+    }
+
+    fn span(&mut self, span: SnapshotSpan) {
+        for n in [span.count, span.oldest, span.since.0] {
+            self.u64(n);
+        }
+    }
+
+    fn space(&mut self, space: &Space) {
+        self.count(space.groups.len());
+        for g in &space.groups {
+            self.u32(g.group);
+            for n in [g.line, g.live, g.old, g.unfinished, g.dead, g.given_back] {
+                self.u64(n);
+            }
+            self.option(g.looked_at, |out, at| out.u64(at.0));
+            self.option(g.held_by.as_deref(), Self::text);
+            self.option(g.stopped.as_deref(), Self::text);
+        }
+        self.count(space.partitions.len());
+        for p in &space.partitions {
+            self.text(&p.name);
+            self.u32(p.group);
+            for n in [p.head, p.marked, p.live] {
+                self.u64(n);
+            }
+            self.retention(p.retention);
+            for n in [p.kept_from, p.since.0, p.versions] {
+                self.u64(n);
+            }
+            self.span(p.snapshots);
+        }
+    }
+
+    fn retentions(&mut self, report: &RetentionReport) {
+        self.count(report.partitions.len());
+        for p in &report.partitions {
+            self.text(&p.name);
+            self.retention(p.retention);
+            for n in [p.picked.cut, p.picked.since.0, p.picked.left, p.picked.gone] {
+                self.u64(n);
+            }
+            self.span(p.picked.snapshots);
+        }
+        self.option(report.later, Self::retention);
     }
 
     fn value(&mut self, value: &Value) {
@@ -282,6 +357,90 @@ impl<'a> In<'a> {
     fn list<T>(&mut self, item: impl FnMut(&mut Self) -> Read<T>) -> Read<Vec<T>> {
         let count = self.u32()? as usize;
         self.items(count, item)
+    }
+
+    /// A flag, and an item if it says that there is one.
+    fn option<T>(&mut self, item: impl FnOnce(&mut Self) -> Read<T>) -> Read<Option<T>> {
+        match self.flag()? {
+            false => Ok(None),
+            true => item(self).map(Some),
+        }
+    }
+
+    fn retention(&mut self) -> Read<Retention> {
+        Ok(Retention {
+            versions: Keep::from_millis(self.u64()?),
+            at_least: self.u64()?,
+            snapshots: self.option(In::snapshots)?,
+        })
+    }
+
+    fn snapshots(&mut self) -> Read<Snapshots> {
+        Ok(Snapshots {
+            every: Duration::from_millis(self.u64()?),
+            keep: Keep::from_millis(self.u64()?),
+            at_least: self.u64()?,
+        })
+    }
+
+    fn span(&mut self) -> Read<SnapshotSpan> {
+        Ok(SnapshotSpan {
+            count: self.u64()?,
+            oldest: self.u64()?,
+            since: Time(self.u64()?),
+        })
+    }
+
+    fn space(&mut self) -> Read<Space> {
+        Ok(Space {
+            groups: self.list(|from| {
+                Ok(GroupSpace {
+                    group: from.u32()?,
+                    line: from.u64()?,
+                    live: from.u64()?,
+                    old: from.u64()?,
+                    unfinished: from.u64()?,
+                    dead: from.u64()?,
+                    given_back: from.u64()?,
+                    looked_at: from.option(In::u64)?.map(Time),
+                    held_by: from.option(In::text)?,
+                    stopped: from.option(In::text)?,
+                })
+            })?,
+            partitions: self.list(|from| {
+                Ok(PartitionSpace {
+                    name: from.text()?,
+                    group: from.u32()?,
+                    head: from.u64()?,
+                    marked: from.u64()?,
+                    live: from.u64()?,
+                    retention: from.retention()?,
+                    kept_from: from.u64()?,
+                    since: Time(from.u64()?),
+                    versions: from.u64()?,
+                    snapshots: from.span()?,
+                })
+            })?,
+        })
+    }
+
+    fn retentions(&mut self) -> Read<RetentionReport> {
+        Ok(RetentionReport {
+            partitions: self.list(|from| {
+                Ok(PartitionRetention {
+                    name: from.text()?,
+                    retention: from.retention()?,
+                    picked: Picked {
+                        cut: from.u64()?,
+                        since: Time(from.u64()?),
+                        left: from.u64()?,
+                        gone: from.u64()?,
+                        snapshots: from.span()?,
+                    },
+                })
+            })?,
+            later: self.option(In::retention)?,
+        })
     }
 
     fn value(&mut self) -> Read<Value> {
@@ -448,10 +607,7 @@ impl Request {
             } => {
                 out = begin(kind::PUT_PROFILE);
                 out.text(name);
-                out.flag(password.is_some());
-                if let Some(password) = password {
-                    out.text(password);
-                }
+                out.option(password.as_deref(), Out::text);
                 out.flag(*admin);
                 out.flag(*enabled);
             }
@@ -461,6 +617,19 @@ impl Request {
             }
             Request::ListProfiles => out = begin(kind::LIST_PROFILES),
             Request::Stop => out = begin(kind::STOP),
+            Request::GetSpace => out = begin(kind::GET_SPACE),
+            Request::Retention {
+                database,
+                change,
+                apply,
+            } => {
+                out = begin(kind::RETENTION);
+                out.option(database.as_deref(), Out::text);
+                out.option(change.versions.map(Keep::millis), Out::u64);
+                out.option(change.at_least, Out::u64);
+                out.option(change.snapshots, |out, s| out.option(s, Out::snapshots));
+                out.flag(*apply);
+            }
         }
         out.end()
     }
@@ -522,16 +691,23 @@ impl Request {
             kind::CREATE_DATABASE => Request::CreateDatabase { name: from.text()? },
             kind::PUT_PROFILE => Request::PutProfile {
                 name: from.text()?,
-                password: match from.flag()? {
-                    false => None,
-                    true => Some(from.text()?),
-                },
+                password: from.option(In::text)?,
                 admin: from.flag()?,
                 enabled: from.flag()?,
             },
             kind::DROP_PROFILE => Request::DropProfile { name: from.text()? },
             kind::LIST_PROFILES => Request::ListProfiles,
             kind::STOP => Request::Stop,
+            kind::GET_SPACE => Request::GetSpace,
+            kind::RETENTION => Request::Retention {
+                database: from.option(In::text)?,
+                change: RetentionChange {
+                    versions: from.option(In::u64)?.map(Keep::from_millis),
+                    at_least: from.option(In::u64)?,
+                    snapshots: from.option(|from| from.option(In::snapshots))?,
+                },
+                apply: from.flag()?,
+            },
             _ => return Err(Malformed("a message a client does not send")),
         };
         from.end(raw, message)
@@ -606,6 +782,14 @@ impl Answer {
                     out.flag(profile.enabled);
                 }
             }
+            Answer::Space(space) => {
+                out = begin(kind::SPACE);
+                out.space(space);
+            }
+            Answer::Retentions(report) => {
+                out = begin(kind::RETENTIONS);
+                out.retentions(report);
+            }
             Answer::Error(failure) => {
                 out = begin(kind::ERROR);
                 out.failure(failure);
@@ -674,6 +858,8 @@ impl Answer {
                     enabled: from.flag()?,
                 })
             })?),
+            kind::SPACE => Answer::Space(from.space()?),
+            kind::RETENTIONS => Answer::Retentions(from.retentions()?),
             kind::ERROR => Answer::Error(from.failure()?),
             kind::ENDED => Answer::Ended(from.failure()?),
             kind::GOODBYE => Answer::Goodbye(from.failure()?),

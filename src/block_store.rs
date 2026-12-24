@@ -67,6 +67,9 @@ impl fmt::Display for BlockKey {
 pub enum BlockStoreError {
     /// No block exists for this key: the store never issued it, or the block has been freed.
     NotFound(BlockKey),
+    /// The block is not there because what it belonged to is not kept any more. A store says so
+    /// only to a reader that has told it how to find out.
+    Reclaimed(BlockKey),
     /// The store could not be reached: no reply came in time, or too few servers are
     /// running.
     Unavailable,
@@ -82,6 +85,7 @@ impl fmt::Display for BlockStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BlockStoreError::NotFound(key) => write!(f, "no block with key {key}"),
+            BlockStoreError::Reclaimed(key) => write!(f, "block {key} is not kept any more"),
             BlockStoreError::Unavailable => write!(f, "the block store is unavailable"),
             BlockStoreError::Corrupt(key) => write!(f, "block {key} is corrupt"),
             BlockStoreError::TooLarge => write!(f, "the block is too large"),

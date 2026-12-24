@@ -4,12 +4,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use magoidb::block_server::BlockServerConfig;
-use magoidb::engine::LocalConfig;
+use magoidb::engine::{LocalConfig, Snapshots};
 use magoidb::lookup::LookupConfig;
+use magoidb::reclaim::ReclaimConfig;
 
 use crate::Result;
 use crate::build::build_scenario;
 use crate::catch_up::catch_up_scenario;
+use crate::clearing::clearing;
+use crate::history::history;
 use crate::probe::sync_probe;
 use crate::scenarios::{commits, flushes, read_data, reads, seals, settle, write_data, writes};
 use crate::sql_costs::sql_costs_scenario;
@@ -26,6 +29,8 @@ enum Command {
     Flushes,
     Tables,
     TablesWriters,
+    Clearing,
+    History,
     CatchUpReads,
     IndexBuild,
     SqlCosts,
@@ -58,6 +63,48 @@ pub(crate) struct Options {
     pub(crate) servers: usize,
     /// The lookup service's open pool (`--open-pool`), if not its default.
     pub(crate) open_pool: Option<usize>,
+    /// The settings that `clearing` runs, one after another.
+    pub(crate) clear: Vec<Clear>,
+    /// How long `clearing` protects a block from being cleared.
+    pub(crate) unfinished: Duration,
+    pub(crate) rewrite_rate: u64,
+    /// The days of `history` before a window is set, and the window.
+    pub(crate) days: u64,
+    pub(crate) keep_days: u64,
+    /// The snapshots that `history` keeps besides, and the days that follow.
+    pub(crate) snapshots: Option<Snapshots>,
+    pub(crate) more_days: u64,
+}
+
+/// What the sweeper of a run of `clearing` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Clear {
+    /// There is none.
+    Off,
+    /// It reports and gives nothing back.
+    Report,
+    /// It has blocks written again once this many percent of them are unused.
+    At(u32),
+}
+
+impl Clear {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Clear::Off),
+            "report" => Some(Clear::Report),
+            _ => (s.parse().ok().filter(|p| (1..=100).contains(p))).map(Clear::At),
+        }
+    }
+}
+
+impl std::fmt::Display for Clear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Clear::Off => write!(f, "off"),
+            Clear::Report => write!(f, "report"),
+            Clear::At(percent) => write!(f, "{percent}%"),
+        }
+    }
 }
 
 impl Options {
@@ -80,6 +127,13 @@ impl Options {
             rate: None,
             servers: 3,
             open_pool: None,
+            clear: vec![Clear::Report, Clear::At(25)],
+            unfinished: Duration::from_secs(10),
+            rewrite_rate: ReclaimConfig::default().rewrite_rate,
+            days: 90,
+            keep_days: 30,
+            snapshots: None,
+            more_days: 3,
         };
         let mut command: Option<Command> = None;
         while let Some(arg) = args.next() {
@@ -112,6 +166,20 @@ impl Options {
                     let every = every.filter(|d| !d.is_zero());
                     options.sweep = Some(every.ok_or(format!("bad --sweep {s}"))?);
                 }
+                "--clear" => {
+                    let list = value("--clear")?;
+                    let settings = list.split(',').map(Clear::parse).collect::<Option<_>>();
+                    options.clear = settings.ok_or(format!("bad --clear {list}"))?;
+                }
+                "--unfinished" => {
+                    let seconds: u64 = number(&value("--unfinished")?)?;
+                    options.unfinished = Duration::from_secs(seconds);
+                }
+                "--rewrite-rate" => options.rewrite_rate = number(&value("--rewrite-rate")?)?,
+                "--days" => options.days = number(&value("--days")?)?,
+                "--keep-days" => options.keep_days = number(&value("--keep-days")?)?,
+                "--snapshots" => options.snapshots = Snapshots::or_none(&value("--snapshots")?)?,
+                "--more-days" => options.more_days = number(&value("--more-days")?)?,
                 "--mib" => options.mib = Some(number(&value("--mib")?)?),
                 "--rows" => {
                     let list = value("--rows")?;
@@ -140,6 +208,8 @@ impl Options {
                 "commits" => command = Some(Command::Commits),
                 "flushes" => command = Some(Command::Flushes),
                 "tables" => command = Some(Command::Tables),
+                "clearing" => command = Some(Command::Clearing),
+                "history" => command = Some(Command::History),
                 "tables-writers" => command = Some(Command::TablesWriters),
                 "catch-up-reads" => command = Some(Command::CatchUpReads),
                 "index-build" => command = Some(Command::IndexBuild),
@@ -174,6 +244,12 @@ impl Options {
         }
         if options.scrub_rate == 0 {
             return Err("--scrub-rate must be at least 1".to_string());
+        }
+        if options.unfinished.is_zero() || options.rewrite_rate == 0 {
+            return Err("--unfinished and --rewrite-rate must be at least 1".to_string());
+        }
+        if options.days == 0 || options.keep_days == 0 {
+            return Err("--days and --keep-days must be at least 1".to_string());
         }
         if options.servers == 0 {
             return Err("--servers must be at least 1".to_string());
@@ -250,6 +326,8 @@ impl Options {
             Command::Flushes => flushes(self),
             Command::Tables => tables_scenario(self),
             Command::TablesWriters => writers_scenario(self),
+            Command::Clearing => clearing(self),
+            Command::History => history(self),
             Command::CatchUpReads => catch_up_scenario(self),
             Command::IndexBuild => build_scenario(self),
             Command::SqlCosts => sql_costs_scenario(self),
@@ -288,6 +366,8 @@ fn print_machine(options: &Options) {
         if options.sync_thread { "ON" } else { "off" },
         options.read_workers,
         match options.sweep {
+            _ if matches!(options.command, Command::Clearing | Command::History) =>
+                "as each run says".to_string(),
             Some(every) => format!("every {every:?}"),
             None => "off".to_string(),
         },

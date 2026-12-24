@@ -16,7 +16,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::service::{FileSync, names};
-use crate::wire::{NodeId, PartitionMeta, Reader, Time, WireError, Writer, crc32c};
+use crate::wire::{
+    KeptSnapshot, NodeId, PartitionMeta, Reader, Retention, Time, WireError, Writer, crc32c,
+};
 
 /// One change to the lookup service's durable state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +40,8 @@ pub(crate) enum Record {
     BlockClosed { block_id: u64, at: Time },
     /// The line of `group` was set at `at` (see [`line`](super::line)).
     LinePicked { group: u32, line: u64, at: Time },
-    /// A block's sealed version, named by its length and checksum.
+    /// A block's sealed version, named by its length and checksum. A block has a new one
+    /// each time it is rewritten.
     Sealed {
         block_id: u64,
         length: u64,
@@ -54,11 +57,29 @@ pub(crate) enum Record {
         old: NodeId,
         new: NodeId,
     },
+    /// A block was deleted because no version uses anything in it. Its id is never used
+    /// again.
+    Freed { block_id: u64 },
     /// A partition was created on these partition servers.
     PartitionCreated {
         partition_id: u64,
         meta: PartitionMeta,
         members: Vec<NodeId>,
+        retention: Retention,
+    },
+    /// The retention of a partition was set, or that of the partitions made after this
+    /// record if it names none.
+    RetentionSet {
+        partition_id: Option<u64>,
+        retention: Retention,
+    },
+    /// The partition's versions before `cut` are not to be kept any more, but for its
+    /// snapshots. Those of `added` join them, and those with an index below `drop_before` go.
+    CutMoved {
+        partition_id: u64,
+        cut: u64,
+        added: Vec<KeptSnapshot>,
+        drop_before: u64,
     },
     /// A partition's epoch started. No epoch is used twice.
     EpochStarted { partition_id: u64, epoch: u64 },
@@ -93,6 +114,9 @@ const BLOCK_SERVERS: u8 = 11;
 const PARTITION_MEMBERS: u8 = 12;
 const BLOCK_CLOSED: u8 = 13;
 const LINE_PICKED: u8 = 14;
+const FREED: u8 = 15;
+const RETENTION_SET: u8 = 16;
+const CUT_MOVED: u8 = 17;
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
@@ -139,6 +163,10 @@ impl Record {
                 w.u64(*length);
                 w.u32(*checksum);
             }
+            Record::Freed { block_id } => {
+                w.u8(FREED);
+                w.u64(*block_id);
+            }
             Record::CopyHeld { block_id, server } => {
                 w.u8(COPY_HELD);
                 w.u64(*block_id);
@@ -159,11 +187,33 @@ impl Record {
                 partition_id,
                 meta,
                 members,
+                retention,
             } => {
                 w.u8(PARTITION_CREATED);
                 w.u64(*partition_id);
                 meta.encode(&mut w);
                 w.nodes(members);
+                retention.encode(&mut w);
+            }
+            Record::RetentionSet {
+                partition_id,
+                retention,
+            } => {
+                w.u8(RETENTION_SET);
+                w.option_u64(*partition_id);
+                retention.encode(&mut w);
+            }
+            Record::CutMoved {
+                partition_id,
+                cut,
+                added,
+                drop_before,
+            } => {
+                w.u8(CUT_MOVED);
+                w.u64(*partition_id);
+                w.u64(*cut);
+                w.u64(*drop_before);
+                KeptSnapshot::encode_all(added, &mut w);
             }
             Record::EpochStarted {
                 partition_id,
@@ -225,6 +275,7 @@ impl Record {
                 length: r.u64()?,
                 checksum: r.u32()?,
             },
+            FREED => Record::Freed { block_id: r.u64()? },
             COPY_HELD => Record::CopyHeld {
                 block_id: r.u64()?,
                 server: NodeId(r.u64()?),
@@ -242,6 +293,17 @@ impl Record {
                 partition_id: r.u64()?,
                 meta: PartitionMeta::decode(&mut r)?,
                 members: r.nodes()?,
+                retention: Retention::decode(&mut r)?,
+            },
+            RETENTION_SET => Record::RetentionSet {
+                partition_id: r.option_u64()?,
+                retention: Retention::decode(&mut r)?,
+            },
+            CUT_MOVED => Record::CutMoved {
+                partition_id: r.u64()?,
+                cut: r.u64()?,
+                drop_before: r.u64()?,
+                added: KeptSnapshot::decode_all(&mut r)?,
             },
             EPOCH_STARTED => Record::EpochStarted {
                 partition_id: r.u64()?,

@@ -12,18 +12,23 @@
 //!
 //! - **Each block.** A sealed file that passes its whole-file check, the version the
 //!   journal records if it records one; otherwise the union of the source servers'
-//!   open files, frozen if any copy is and incomplete only if every copy is. Two copies
+//!   open files, frozen if any copy is and incomplete only if every copy is. If that is
+//!   incomplete or there is none, a sound sealed file of another version is taken, the
+//!   longest if there are several. A system stopped while a block was being rewritten
+//!   may hold only such a file: either the old one or the new one, and both hold all that
+//!   is still used. Two copies
 //!   of one allocation that differ are refused, and so is a block being sealed or
 //!   sealed with nothing to copy. An open block with no file anywhere was never
 //!   written (the lookup service creates its open pool's blocks before any client
-//!   writes to them), and is not copied.
+//!   writes to them), and is not copied. Nor is a block that was freed.
 //! - **Each partition.** The most advanced log among its members' (the later epoch of
 //!   the last entry, then the longer log), from at least a majority of them. A
 //!   partition the journal never appointed a primary for has no entries, and its
 //!   members create their logs only when they first hear from the lookup service, so
 //!   where fewer than a majority have one it gets a new log, its `Meta` record alone.
 //! - **The lookup journal.** The source's valid records, then a `BlockServers` and a
-//!   `PartitionMembers` record for every block and partition, a `CopyHeld` for each
+//!   `PartitionMembers` record for every block and partition, a `Sealed` for each block
+//!   whose copy is another version than the one recorded, a `CopyHeld` for each
 //!   target server given a block's sealed version, and an `EpochStarted` for every
 //!   partition above every epoch and promise seen, so that the target elects a primary
 //!   for each when it starts.
@@ -68,7 +73,8 @@ pub struct Reshaped {
     pub bytes_written: u64,
     /// Source files not copied: sealed files set aside as damaged (`.corrupt`), sealed
     /// files part way through being written, copies the journal does not record, block
-    /// files of blocks it does not know, and logs of partitions it does not know.
+    /// files of blocks it does not know or that were freed, and logs of partitions it does
+    /// not know.
     pub left_behind: Vec<PathBuf>,
 }
 
@@ -556,10 +562,28 @@ pub(crate) fn run(
             block_id: b.block_id,
             servers: target_blocks.clone(),
         }));
-        let sealed_now =
-            matches!(b.state, BlockState::Sealed { .. }) && matches!(copy, Copy::Sealed { .. });
+        let mut sealed_now = false;
+        let mut new_version = false;
+        if let (
+            BlockState::Sealed { .. },
+            &Copy::Sealed {
+                length, checksum, ..
+            },
+        ) = (b.state, copy)
+        {
+            sealed_now = true;
+            new_version = b.state != (BlockState::Sealed { length, checksum });
+            if new_version {
+                // This forgets the holders of the version before.
+                journal.extend(framed(&Record::Sealed {
+                    block_id: b.block_id,
+                    length,
+                    checksum,
+                }));
+            }
+        }
         for &server in &target_blocks {
-            let holder = b.holders.contains(&server);
+            let holder = b.holders.contains(&server) && !new_version;
             if sealed_now && !holder {
                 journal.extend(framed(&Record::CopyHeld {
                     block_id: b.block_id,
@@ -671,7 +695,9 @@ fn settle_block(
         BlockState::Sealed { length, checksum } => Some((length, checksum)),
         _ => None,
     };
-    // A sound sealed file, of the version the journal records if it records one.
+    // A sound sealed file, of the version the journal records if it records one. A sound
+    // one of another version is kept in mind: its length, and the rest of what names it.
+    let mut other: Option<(u64, u32, PathBuf)> = None;
     for files in servers {
         let Some(path) = files
             .blocks
@@ -682,15 +708,23 @@ fn settle_block(
         };
         match block_files::check_sealed(path, b.block_id) {
             Ok((length, checksum)) if recorded.is_none_or(|v| v == (length, checksum)) => {
+                left_behind.extend(other.map(|(.., path)| path));
                 return Ok(Copy::Sealed {
                     from: path.clone(),
                     length,
                     checksum,
                 });
             }
-            // Damaged, or another version than the journal's: a server would set it
-            // aside.
-            Ok(_) => left_behind.push(path.clone()),
+            Ok((length, checksum)) => {
+                let found = (length, checksum, path.clone());
+                match &mut other {
+                    Some(longest) if longest.0 < length => {
+                        left_behind.push(std::mem::replace(longest, found).2);
+                    }
+                    Some(_) => left_behind.push(found.2),
+                    None => other = Some(found),
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::InvalidData => left_behind.push(path.clone()),
             Err(err) => return Err(err),
         }
@@ -707,23 +741,32 @@ fn settle_block(
             Err(err) => return Err(err),
         }
     }
-    if from.is_empty() {
-        if b.state == BlockState::Open {
-            return Ok(Copy::Unwritten);
+    let union = (!from.is_empty())
+        .then(|| union_of(b.block_id, b.group, &from))
+        .transpose()?;
+    match (union, other) {
+        // Open files that lack nothing hold all that any sealed file does.
+        (Some(union), other) if !union.incomplete || other.is_none() => {
+            left_behind.extend(other.map(|(.., path)| path));
+            Ok(Copy::Open {
+                group: b.group,
+                ids: ids_of(&union),
+                frozen: union.frozen,
+                incomplete: union.incomplete,
+                from,
+            })
         }
-        return Err(invalid_data(format!(
+        (_, Some((length, checksum, from))) => Ok(Copy::Sealed {
+            from,
+            length,
+            checksum,
+        }),
+        _ if b.state == BlockState::Open => Ok(Copy::Unwritten),
+        _ => Err(invalid_data(format!(
             "block {}: no sound sealed file and no open file on any server",
             b.block_id
-        )));
+        ))),
     }
-    let union = union_of(b.block_id, b.group, &from)?;
-    Ok(Copy::Open {
-        group: b.group,
-        ids: ids_of(&union),
-        frozen: union.frozen,
-        incomplete: union.incomplete,
-        from,
-    })
 }
 
 /// The union of the open files at `paths`, which are copies of block `block_id` of
@@ -902,6 +945,18 @@ fn verify(
         };
         if b.holders != holders {
             return fail(format!("block {block_id}: holders {:?}", b.holders));
+        }
+        if let (
+            BlockState::Sealed { length, checksum },
+            Copy::Sealed {
+                length: l,
+                checksum: c,
+                ..
+            },
+        ) = (b.state, copy)
+            && (length, checksum) != (*l, *c)
+        {
+            return fail(format!("block {block_id}: the journal's version"));
         }
         for (_, dir) in &target.block_servers {
             match copy {

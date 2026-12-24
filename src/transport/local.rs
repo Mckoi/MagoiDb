@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -26,6 +27,8 @@ struct Shared {
     start: Instant,
     /// The computer's clock at `start`, as [`read_clock`] gives it.
     started_at: u64,
+    /// The milliseconds by which [`advance`](LocalNetwork::advance) has set the time forward.
+    advanced: AtomicU64,
     inboxes: Mutex<HashMap<NodeId, Inbox>>,
 }
 
@@ -39,6 +42,7 @@ impl LocalNetwork {
         Self(Arc::new(Shared {
             start: Instant::now(),
             started_at: read_clock(SystemTime::now()),
+            advanced: AtomicU64::new(0),
             inboxes: Mutex::new(HashMap::new()),
         }))
     }
@@ -48,7 +52,16 @@ impl LocalNetwork {
     /// computer's clock while the network runs disturbs no heartbeat or timeout.
     pub fn now(&self) -> Time {
         let since = u64::try_from(self.0.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Time(self.0.started_at.saturating_add(since))
+        let advanced = self.0.advanced.load(Ordering::Relaxed);
+        Time((self.0.started_at.saturating_add(since)).saturating_add(advanced))
+    }
+
+    /// Sets the time forward for every node, as if `by` had passed. This is for measuring what
+    /// takes months. Every timeout that is under way ends too, so nothing should be.
+    #[doc(hidden)]
+    pub fn advance(&self, by: Duration) {
+        let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.0.advanced.fetch_add(by, Ordering::Relaxed);
     }
 
     /// Connects a node at `id`. An endpoint already at `id` is closed.

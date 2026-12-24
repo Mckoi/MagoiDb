@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use magoidb::engine::{Connector, PendingCommit, StopFlag, StopReason};
+use magoidb::engine::{self, Connector, PendingCommit, StopFlag, StopReason};
 use magoidb::model::tables::Db;
 
 use crate::outgoing::Outgoing;
@@ -669,6 +669,29 @@ fn administer<C: Connector>(conn: &Connection<C>, request: Request) -> Result<An
         } => profiles.put(&name, password.as_deref(), admin, enabled)?,
         Request::DropProfile { name } => profiles.remove(&name)?,
         Request::ListProfiles => return Ok(Answer::Profiles(profiles.list()?)),
+        Request::GetSpace => {
+            let space = server.engine.space();
+            return space
+                .map(Answer::Space)
+                .map_err(|err| failures::sweeper(&err));
+        }
+        Request::Retention {
+            database,
+            change,
+            apply,
+        } => {
+            let name = database.as_deref();
+            let report = match apply {
+                true => server.engine.change_retention(name, change),
+                false => server.engine.try_retention(name, change),
+            };
+            return report.map(Answer::Retentions).map_err(|err| match name {
+                Some(name) if !matches!(err, engine::Error::Io(_)) => {
+                    failures::database(&err, name)
+                }
+                _ => failures::sweeper(&err),
+            });
+        }
         Request::Stop => server.go_to(Phase::Asked),
         _ => return Err(failures::internal(&"a request of no one's")),
     }

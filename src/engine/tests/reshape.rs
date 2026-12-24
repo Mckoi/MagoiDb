@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::support::{quick, rk};
 use crate::block_server::BlockServerConfig;
 use crate::block_server::files as block_files;
-use crate::block_store::BlockStore;
+use crate::block_store::{BlockKey, BlockStore, BlockStoreError};
 use crate::engine::reshape::{Layout, Step, reshape_dirs, run};
 use crate::engine::shape;
 use crate::engine::*;
@@ -26,7 +26,7 @@ use crate::test_support::{
     tiny_server_config, transact,
 };
 use crate::transport::sim::SimConfig;
-use crate::wire::{BlockState, LogEntry, NodeId, PartitionMeta};
+use crate::wire::{AllocId, BlockState, LogEntry, NodeId, PartitionMeta};
 
 /// [`quick`] in `shape`, with small blocks, so that a few commits fill and seal some.
 fn config(shape: Shape) -> LocalConfig {
@@ -698,6 +698,7 @@ fn a_partition_never_given_a_primary_is_copied_with_new_logs() {
                 partition_id,
                 meta: meta.clone(),
                 members: partitions[0].members.clone(),
+                retention: crate::wire::Retention::default(),
             },
             Record::EpochStarted {
                 partition_id,
@@ -997,4 +998,145 @@ fn logs_whose_members_moved_different_numbers_of_entries() {
         kind(reshape(&src, base.path().join("refused"), whole)),
         io::ErrorKind::InvalidData
     );
+}
+
+/// A stopped source with one sealed block: the source, the block, what was written there,
+/// and the version of its sealed file.
+type OneBlock = (SimCluster, u64, Vec<(BlockKey, Vec<u8>)>, (u64, u32));
+
+/// A source of `shape` with one sealed block of 12 allocations, stopped.
+fn one_sealed_block(name: &str, shape: Shape) -> OneBlock {
+    let mut source = SimCluster::with_shape(
+        name,
+        SimConfig::default(),
+        shape,
+        BlockServerConfig {
+            soft_limit: 64 << 10,
+            hard_limit: 128 << 10,
+            ..tiny_server_config()
+        },
+        LookupConfig {
+            max_open_age: Duration::from_secs(1),
+            ..sim_lookup_config()
+        },
+    );
+    let mut client = source.client(sim_client_config());
+    let written: Vec<(BlockKey, Vec<u8>)> = (0..12u128)
+        .map(|k| {
+            let value = bytes(k, 4)[..60].to_vec();
+            (client.write(&value).unwrap(), value)
+        })
+        .collect();
+    drop(client);
+    source.network.run_for(Duration::from_secs(3));
+    source.stop_all();
+    let block = block_of(written[0].0);
+    assert!(written.iter().all(|(key, _)| block_of(*key) == block));
+    let dir = source.dir().to_path_buf();
+    shape::write(&dir, shape).unwrap();
+    std::fs::write(dir.join("magoi.lock"), b"").unwrap();
+    let path = block_files::sealed_path(&source.server_dir(0), block);
+    let version = block_files::check_sealed(&path, block).unwrap();
+    (source, block, written, version)
+}
+
+/// Puts a sealed file of `block` with only `kept` in place of the one in `dir`, as a
+/// rewrite does, and returns its version.
+fn put_rewritten(dir: &Path, block: u64, kept: &[(BlockKey, Vec<u8>)]) -> (u64, u32) {
+    let allocations: Vec<(u64, Vec<u8>)> = (kept.iter())
+        .map(|(key, bytes)| (AllocId::from_u128(key.as_u128()).local(), bytes.clone()))
+        .collect();
+    let path = block_files::sealed_path(dir, block);
+    std::fs::remove_file(&path).unwrap();
+    crate::block_server::write_sealed_file(&path, block, &allocations, 128);
+    block_files::check_sealed(&path, block).unwrap()
+}
+
+/// A system stopped in the middle of a rewrite. In the first source the server had put the
+/// new file in place, and the journal did not know yet. In the second the journal names the
+/// new file, and the only server that had it lost it. The target takes the file there is,
+/// and its journal names that one.
+#[test]
+fn a_block_stopped_during_a_rewrite_is_copied_in_the_version_there_is() {
+    let single = one_sealed_block("reshape_rewritten_single", Shape::single());
+    let three = one_sealed_block("reshape_rewritten_three", Shape::whole(3, 3));
+    for (first, (source, block, written, old)) in [(true, single), (false, three)] {
+        let dir = source.dir().to_path_buf();
+        let kept = &written[..4];
+        let new = put_rewritten(&source.server_dir(0), block, kept);
+        assert!(new.0 < old.0);
+        let mut expected = (new, kept);
+        if !first {
+            let (length, checksum) = new;
+            let sealed = Record::Sealed {
+                block_id: block,
+                length,
+                checksum,
+            };
+            let server = NodeId(1);
+            let held = Record::CopyHeld {
+                block_id: block,
+                server,
+            };
+            journal_append(&dir.join("lookup"), &[sealed, held]);
+            // The server's disk was replaced. It was asked about the block since, and has
+            // an empty open file that it knows to be incomplete.
+            std::fs::remove_file(block_files::sealed_path(&source.server_dir(0), block)).unwrap();
+            let empty = block_files::OpenFile {
+                group: crate::wire::NO_GROUP,
+                frozen: true,
+                incomplete: true,
+                entries: Vec::new(),
+            };
+            let open = block_files::open_path(&source.server_dir(0), block);
+            block_files::write_open(&open, block, &empty).unwrap();
+            // Another server's file holds less than the third's, so the third's is taken.
+            put_rewritten(&source.server_dir(1), block, &written[..6]);
+            expected = (old, &written);
+        }
+        let from = if first {
+            Shape::single()
+        } else {
+            Shape::whole(3, 3)
+        };
+        for to in [Shape::single(), Shape::whole(3, 3)] {
+            let target = TempDir::new("reshape_rewritten_target");
+            let layout = sim_layout(target.path(), to);
+            let done = run(&sim_layout(&dir, from), from, &layout, to, Step::Done).unwrap();
+            let less = block_files::sealed_path(&source.server_dir(1), block);
+            assert_eq!(done.left_behind.contains(&less), !first, "{done:?}");
+            let mut c = sim_system(target, to);
+            let probe = c.endpoint();
+            let ((length, checksum), written) = expected;
+            let state = BlockState::Sealed { length, checksum };
+            assert_eq!(crate::test_support::locate(&probe, block).1, state, "{to}");
+            for (key, value) in written {
+                for &server in &c.servers {
+                    let got = crate::test_support::read_from(&probe, server, *key);
+                    assert_eq!(got.as_ref(), Some(value), "{to}");
+                }
+            }
+        }
+    }
+}
+
+/// A block that was freed is not copied, though a server that was away still has its file.
+/// Its id is not used again in the target.
+#[test]
+fn a_freed_block_is_left_behind() {
+    let shape = Shape::single();
+    let (source, block, written, _) = one_sealed_block("reshape_freed", shape);
+    let dir = source.dir().to_path_buf();
+    journal_append(&dir.join("lookup"), &[Record::Freed { block_id: block }]);
+    let target = TempDir::new("reshape_freed_target");
+    let layout = sim_layout(target.path(), shape);
+    let done = run(&sim_layout(&dir, shape), shape, &layout, shape, Step::Done).unwrap();
+    let path = block_files::sealed_path(&source.server_dir(0), block);
+    assert!(done.left_behind.contains(&path), "{done:?}");
+    let mut c = sim_system(target, shape);
+    assert!(!block_files::sealed_path(&c.server_dir(0), block).exists());
+    let mut client = c.client(sim_client_config());
+    let key = written[0].0;
+    assert_eq!(client.read(key), Err(BlockStoreError::NotFound(key)));
+    assert!(block_of(client.write(b"new").unwrap()) > block);
 }

@@ -40,6 +40,7 @@ mod pool;
 mod record;
 mod reshape;
 pub(crate) mod shape;
+mod sweeper;
 mod tx;
 mod upload;
 mod view;
@@ -57,12 +58,17 @@ pub use crate::btree::{BTreeError, RecordKey, StopFlag, StopReason};
 pub use crate::partition::{
     CommitRejection, Head, PartitionClientConfig, PartitionError, PendingCommit, Registry, TreeCaps,
 };
-pub use crate::reclaim::{GroupSpace, PartitionSpace, ReclaimConfig, Space};
+pub use crate::reclaim::{
+    GroupSpace, Keep, KeptSnapshot, PartitionRetention, PartitionSpace, Picked, ReclaimConfig,
+    Retention, RetentionChange, SnapshotSpan, Snapshots, Space,
+};
+pub use crate::wire::Time;
 pub use error::Error;
 pub use local::{LocalConfig, LocalConnector};
 pub use record::{Appender, Record, RecordMut};
 pub use reshape::{Reshaped, ShapeReport, reshape, shape_of};
 pub use shape::Shape;
+pub use sweeper::{Kept, RetentionReport};
 pub use tx::{EditKind, Tx};
 pub use upload::{Upload, Uploaded};
 pub use view::{Keys, View};
@@ -85,6 +91,11 @@ pub trait Connector: Send + Sync + 'static {
 
     /// Where the lookup service is.
     fn lookup(&self) -> NodeId;
+
+    /// Where the system's sweeper is, if one runs. It says what space is used for.
+    fn sweeper(&self) -> Option<NodeId> {
+        None
+    }
 
     /// Closes an address that [`endpoint`](Self::endpoint) gave out, once its endpoint
     /// is dropped.
@@ -290,7 +301,11 @@ impl<C: Connector> Engine<C> {
     }
 
     /// Gives a set back to the pool, or releases it if the pool is full.
-    fn give_back(&self, set: ClientSet<C::Endpoint>) {
+    fn give_back(&self, mut set: ClientSet<C::Endpoint>) {
+        // It holds a handle of this engine, which would never be dropped.
+        if let Some(store) = &mut set.store {
+            store.ask_if_missing(None);
+        }
         let mut pool = lock(&self.inner.pool);
         // A set whose block client did not come back is not reused.
         if pool.len() < self.inner.settings.max_idle_sets && set.store.is_some() {

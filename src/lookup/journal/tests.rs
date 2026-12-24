@@ -1,9 +1,11 @@
 //! Tests of the lookup journal: records encoded and replayed in order, a journal cut
 //! anywhere or damaged, the sync at open, and reading one without changing it.
 
+use std::time::Duration;
+
 use super::*;
 use crate::test_support::TempDir;
-use crate::wire::{NO_GROUP, Time};
+use crate::wire::{Keep, NO_GROUP, Time};
 
 fn records() -> Vec<Record> {
     vec![
@@ -54,6 +56,36 @@ fn records() -> Vec<Record> {
                 line: 9,
             },
             members: vec![NodeId(500), NodeId(501), NodeId(502)],
+            retention: Retention {
+                versions: Keep::For(Duration::from_secs(90)),
+                at_least: 7,
+                snapshots: None,
+            },
+        },
+        Record::RetentionSet {
+            partition_id: None,
+            retention: Retention {
+                versions: Keep::For(Duration::ZERO),
+                at_least: 0,
+                snapshots: None,
+            },
+        },
+        Record::RetentionSet {
+            partition_id: Some(1),
+            retention: Retention::default(),
+        },
+        Record::CutMoved {
+            partition_id: 1,
+            cut: 9,
+            added: vec![
+                KeptSnapshot::default(),
+                KeptSnapshot {
+                    index: 5,
+                    time: Time(6),
+                    root: Some(u128::MAX),
+                },
+            ],
+            drop_before: 3,
         },
         Record::EpochStarted {
             partition_id: 1,

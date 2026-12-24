@@ -59,11 +59,15 @@ impl Backoff {
 }
 
 /// Whether a commit rejected for `reason` is worth running again from the new head:
-/// [`Stale`](CommitRejection::Stale), [`Conflict`](CommitRejection::Conflict) and
-/// [`BaseTooOld`](CommitRejection::BaseTooOld). The others would be rejected again.
+/// [`Stale`](CommitRejection::Stale), [`Conflict`](CommitRejection::Conflict),
+/// [`BaseTooOld`](CommitRejection::BaseTooOld) and [`Expired`](CommitRejection::Expired). The
+/// others would be rejected again.
 pub fn worth_another_attempt(reason: &CommitRejection) -> bool {
     matches!(
         reason,
-        CommitRejection::Stale | CommitRejection::Conflict(_) | CommitRejection::BaseTooOld
+        CommitRejection::Stale
+            | CommitRejection::Conflict(_)
+            | CommitRejection::BaseTooOld
+            | CommitRejection::Expired
     )
 }

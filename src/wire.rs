@@ -20,13 +20,15 @@ pub mod chunk;
 pub mod disk;
 pub mod message;
 pub mod partition;
+pub mod retention;
 pub mod runs;
 pub mod sweep;
 
-pub use message::{BlockState, Message, RejectReason};
+pub use message::{BlockState, Message, RejectReason, RewriteEnd};
 pub use partition::{
-    CommitRejection, HeldPartition, LogEntry, NO_GROUP, Outcome, PartitionMeta, TreeCaps,
+    Bounds, CommitRejection, HeldPartition, LogEntry, NO_GROUP, Outcome, PartitionMeta, TreeCaps,
 };
+pub use retention::{Keep, KeptSnapshot, MOST_SNAPSHOTS, Retention, RetentionChange, Snapshots};
 pub use runs::Run;
 pub use sweep::{ListedBlock, ListedPartition, Sweep};
 
@@ -72,6 +74,30 @@ impl Time {
     /// How long after `earlier` this is, or zero if it is not later.
     pub fn since(self, earlier: Time) -> Duration {
         Duration::from_millis(self.0.saturating_sub(earlier.0))
+    }
+}
+
+impl fmt::Display for Time {
+    /// The date and the time of day in UTC, to the minute.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let minutes = self.0 / 60_000;
+        let (day, minute) = (minutes / 1440, minutes % 1440);
+        // Days are counted from 1 March of the year 0, so that a leap day ends its year. An
+        // era is 400 years, which always have the same number of days.
+        let day = day + 719_468;
+        let (era, day) = (day / 146_097, day % 146_097);
+        let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+        let day = day - (365 * year + year / 4 - year / 100);
+        let month = (5 * day + 2) / 153;
+        let day = day - (153 * month + 2) / 5 + 1;
+        let (month, turned) = if month < 10 {
+            (month + 3, 0)
+        } else {
+            (month - 9, 1)
+        };
+        let year = era * 400 + year + turned;
+        let (hour, minute) = (minute / 60, minute % 60);
+        write!(f, "{year}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
     }
 }
 
@@ -476,6 +502,24 @@ const CRC32C_TABLE: [u32; 256] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_printed_as_a_date() {
+        const DAY: u64 = 86_400_000;
+        for (ms, printed) in [
+            (0, "1970-01-01 00:00 UTC"),
+            (58 * DAY, "1970-02-28 00:00 UTC"),
+            (59 * DAY - 1, "1970-02-28 23:59 UTC"),
+            (59 * DAY, "1970-03-01 00:00 UTC"),
+            (951_782_400_000, "2000-02-29 00:00 UTC"),
+            (951_868_800_000, "2000-03-01 00:00 UTC"),
+            (1_704_067_199_999, "2023-12-31 23:59 UTC"),
+            (1_709_210_096_000, "2024-02-29 12:34 UTC"),
+            (4_107_542_400_000, "2100-03-01 00:00 UTC"),
+        ] {
+            assert_eq!(Time(ms).to_string(), printed);
+        }
+    }
 
     #[test]
     fn crc32c_check_values() {

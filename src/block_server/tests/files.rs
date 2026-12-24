@@ -267,7 +267,11 @@ fn a_server_keeps_at_most_max_open_files_sealed_files_open() {
     assert_eq!(s.open_sealed_files(), 2);
     // Dropping a block with an open file deletes it, which Windows refuses while the
     // file is open.
-    assert!(from_lookup_all(&mut s, Message::Drop { block_id: 5 }).is_empty());
+    let dropped = Message::Dropped { block_id: 5 };
+    assert_eq!(
+        from_lookup_all(&mut s, Message::Drop { block_id: 5 }),
+        [dropped]
+    );
     assert!(!path(5).exists());
     assert_eq!(s.open_sealed_files(), 1);
 }
@@ -281,7 +285,11 @@ fn drop_deletes_a_block() {
     // Only the lookup service may drop.
     assert_eq!(call(&mut s, Message::Drop { block_id: 1 }), None);
     assert_eq!(read(&mut s, id(1, 0, 0)), Some(b"x".to_vec()));
-    assert!(from_lookup_all(&mut s, Message::Drop { block_id: 1 }).is_empty());
+    let dropped = Message::Dropped { block_id: 1 };
+    assert_eq!(
+        from_lookup_all(&mut s, Message::Drop { block_id: 1 }),
+        [dropped]
+    );
     assert_eq!(read(&mut s, id(1, 0, 0)), None);
     assert!(!s.open_path(1).exists());
 }

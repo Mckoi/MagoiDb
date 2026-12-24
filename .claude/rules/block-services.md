@@ -49,7 +49,7 @@ The file comments and rustdoc describe what each part does, with the file format
 
 ## Where the design is
 
-These plans are built, with three exceptions. Compression, step 8 of the first plan, was skipped, so sealed files use the codec `none`. The block cache of the second plan was left out. `reclaim-space-plan.md` is only partly built: `AGENTS.md` says which steps are. Each plan's Implementation notes say where the code departs from it.
+These plans are built, with two exceptions. Compression, step 8 of the first plan, was skipped, so sealed files use the codec `none`. The block cache of the second plan was left out. Each plan's Implementation notes say where the code departs from it.
 
 | Part | Plan in `docs/` |
 | --- | --- |
@@ -131,7 +131,7 @@ Each partition and each block belongs to one group for good. To find which of a 
 - The seal of a block starts when the block is full, when it has been open for `max_open_age`, or when a server of its set is lost.
 - A pool block is journaled before any client writes to it. It may therefore have no file on any server.
 - The seal's freeze, decision and build are kept in memory alone. After a restart, a block that was being sealed starts again from the freeze.
-- `Freeze`, `Fetch` and `Drop` carry an increasing stamp as their request id. A server ignores one that is older than the last it acted on for the block. The lookup service ignores a reply to a request stamped before the server last registered.
+- `Freeze`, `Fetch`, `Rewrite` and `Drop` carry an increasing stamp as their request id. A server ignores one that is older than the last it acted on for the block. The lookup service ignores a reply to a request stamped before the server last registered.
 - The builder is the server that holds the most ids, unless it has failed to build this block before. Ties go to the server with the fewest builds under way, and then by turns that depend on the block's id.
 - If every holder of a sealed block is lost before the file was copied, the block is sealed again. That second seal decides only from a list that its server reports complete, because an incomplete list could lose acknowledged data.
 - **In the single shape, damage to the only sealed copy is final.** The server's list is then incomplete, so the block stays `Sealing` and its reads fail. A test keeps this behaviour in place.
@@ -139,6 +139,20 @@ Each partition and each block belongs to one group for good. To find which of a 
 - Only a reshape writes the records `BlockServers` and `PartitionMembers`.
 - To read a stopped system, use `LookupService::read_only` or `read_journal`. They neither cut nor sync the journal.
 - `lookup/line.rs` starts the seal of blocks that have been open too long, and picks each group's line. `.claude/rules/reclaim.md` describes that, and `.claude/rules/partition.md` the partitions.
+- `lookup/retention.rs` keeps how long each partition holds its old versions. The journal has it from the partition's creation on, so the config of a later start changes nothing. The journal also has each partition's cut and the list of its snapshots (`Record::CutMoved`), and no other place has that list. The cut is journaled before it is sent to the primary, so it is sent again after a restart.
+
+## Giving space back
+
+The sweeper asks the lookup service to *rewrite* a sealed block: to replace its file with one that holds only the allocations still used. If none are, the block is *freed*, which deletes it. `lookup/rewrite.rs` decides and coordinates, and `block_server/rewrite.rs` does the work. The comments at the top of both give the steps.
+
+- **A block is touched only if it is sealed, of a group, below the group's line, and every partition of the group has that line in a committed entry.** The lookup service checks this itself, whatever the sweeper has found.
+- **A block may change its version now.** The journal's last `Sealed` record names it. A server away during a rewrite comes back with an older file, and copies the new one.
+- The new file is in place on one server before the journal names it. So a server can hold a newer file than the journal says. Registration then corrects the record, and the server copies the journal's version. In the single shape there is nothing to copy, and the block is sealed again from the file there is.
+- **A rewrite starts only while every server of the set is alive and holds the file.** Until the others have copied the new file, their old ones are what the block is restored from if the new one is lost.
+- **Never take just any sealed file as the block's version.** A first seal may have been decided from incomplete lists, and a file from an attempt that was given up can then lack acknowledged data. An answer to a rewrite counts only from a server that was on record as a holder of the version it was asked about.
+- **A deletion is journaled before any server hears of it.** `Drop` goes to a server until it answers `Dropped`, which it does only once its files are gone. A server that registers with a freed block is told again.
+- An id below the next new one that has no block in the journal was freed. An id the journal never gave out is never dropped, because the journal may be the one at fault.
+- Requests are kept in memory alone. After a restart the sweeper has to send its request again.
 
 ## The client
 
@@ -149,8 +163,9 @@ Each partition and each block belongs to one group for good. To find which of a 
   - One that stored some of the window's allocations and then took no more. The window simply runs on into the next block.
   - One that its servers say is full or closed, since other clients filled it first. This holds only until the window has taken `max_attempts` request timeouts, so that a write still ends.
 - A shortage of live servers (`NoServers`) is waited out for up to `max_attempts` request timeouts.
-- `written()` gives the group and the oldest block that stored something since `begin_work`. A commit sends both to the primary. `take_over` adds the blocks of an upload that a transaction adopts.
-- `free` always fails, because nothing is deleted yet.
+- `written()` gives the group and the oldest block that stored something since `begin_work`. A commit sends both to the primary, which refuses it if the oldest block is below the group's line. `take_over` adds the blocks of an upload that a transaction adopts.
+- `free` always fails. Only the sweeper gives space back, and it asks the lookup service.
+- A read can reach a server between its rename of a new sealed file and the read worker's look at it. The chunk is then not where the worker was told, and fails its checksum. The client asks the next server, and goes round the set twice.
 
 ## Tests
 
@@ -195,6 +210,7 @@ Each of these environment variables breaks one rule, and the tests should then f
 - The model tests crash one step in `CRASH_ONE_IN`. Their runs in the single shape crash more often, because there are fewer services to crash. That rate is `CRASH_ONE_IN_SINGLE` for the block services and `SINGLE_CRASH_ONE_IN` for the partitions.
 - `single_lookup_config` puts the heartbeat timeout out of reach, as the single preset does. A server is then never taken as lost.
 - In the single shape, a model test asks a read again on `Unavailable`, because a read asks each server of a set only twice.
+- Both model tests give up some of the written keys and have blocks rewritten and freed meanwhile. `wait_until_sealed` waits until every server has the version on record, since a server may hold an older one for a while.
 - `failing_syncs` makes the sync of a chosen file or directory fail.
 
 ## Where things are
@@ -203,6 +219,6 @@ Each of these environment variables breaks one rule, and the tests should then f
 - `transport.rs`, `transport/local.rs`, `transport/sim.rs`: the networks, of threads and of the tests.
 - `service.rs`: the `Service` trait and the runner. `service/sync.rs`: syncs and held messages. `service/names.rs`: the names of files. `service/stats.rs`: the counters that the load tool reads.
 - `host.rs`: starting worker threads.
-- `block_server.rs`: the messages and the reads of open blocks. In `block_server/`: `open.rs` and `sealed.rs` are the two kinds of file. `seal.rs` freezes, builds and copies. `jobs.rs` and `disk.rs` are the two sides of the disk worker. `reads.rs` has the read workers, and `scrub.rs` the scrub.
-- `lookup.rs`: ids, placement and registration. In `lookup/`: `journal.rs`, `seal.rs` for sealing and repair, `line.rs`, and `partitions.rs`.
+- `block_server.rs`: the messages and the reads of open blocks. In `block_server/`: `open.rs` and `sealed.rs` are the two kinds of file. `seal.rs` freezes, builds and copies. `jobs.rs` and `disk.rs` are the two sides of the disk worker. `reads.rs` has the read workers, `scrub.rs` the scrub, and `rewrite.rs` replaces sealed files with smaller ones.
+- `lookup.rs`: ids, placement and registration. In `lookup/`: `journal.rs`, `seal.rs` for sealing and repair, `rewrite.rs` for giving space back, `line.rs`, and `partitions.rs`.
 - `block_store/cluster.rs`: the client.

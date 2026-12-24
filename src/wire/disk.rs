@@ -220,14 +220,16 @@ pub enum DiskOutcome {
         codec: u8,
         table: RowPiece<TableRow>,
     },
-    /// These allocations fail their checksums in the open file. No sealed file was
-    /// written. At most as many as fit in one frame.
+    /// A build found that these allocations fail their checksums in the open file, or a
+    /// rewrite found that the sealed file does not hold these ids it was to keep. No sealed
+    /// file was written. At most as many as fit in one frame.
     Damaged { ids: Vec<u64> },
     /// The job could not be done: a file could not be read or written, or a copy does
     /// not check out.
     Failed,
     /// A scrubbed sealed file is `whole`: it holds together, matches its file checksum
-    /// and is the version asked about. Not whole means it is damaged.
+    /// and is the version asked about. Not whole means it is damaged. A rewrite answers
+    /// this too, with `whole` false, if the file it was to read is damaged.
     Scrubbed { whole: bool },
 }
 

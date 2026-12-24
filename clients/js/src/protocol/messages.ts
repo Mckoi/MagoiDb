@@ -41,6 +41,8 @@ export const Kind = {
   DropProfile: 34,
   ListProfiles: 35,
   Stop: 36,
+  GetSpace: 37,
+  Retention: 38,
 
   Welcome: 128,
   Ok: 129,
@@ -57,6 +59,8 @@ export const Kind = {
   Error: 140,
   Ended: 141,
   Goodbye: 142,
+  Space: 143,
+  Retentions: 144,
 } as const;
 
 /** Parameters: an array for `?1`, `?2` and on, or an object by name. */
@@ -150,6 +154,7 @@ export const rollback = (): Buffer => bare(Kind.Rollback);
 export const resume = (): Buffer => bare(Kind.Resume);
 export const listProfiles = (): Buffer => bare(Kind.ListProfiles);
 export const stop = (): Buffer => bare(Kind.Stop);
+export const getSpace = (): Buffer => bare(Kind.GetSpace);
 
 function named(kind: number, text: string, what: string): Buffer {
   const w = beginFrame(kind, 0, 0);
@@ -253,6 +258,41 @@ export function putProfile(name: string, password: string | undefined, admin: bo
   return endFrame(w);
 }
 
+/** Stands for `'forever'` where a number of milliseconds is written. */
+const FOREVER = 0xffff_ffff_ffff_ffffn;
+
+function writeKeep(w: Writer, keep: number | 'forever'): void {
+  w.u64(keep === 'forever' ? FOREVER : keep);
+}
+
+export function retention(change: RetentionChange, apply: boolean): Buffer {
+  const { database, versions, atLeast, snapshots } = change;
+  const w = beginFrame(Kind.Retention, 0, 0);
+  w.flag(database !== undefined);
+  if (database !== undefined) {
+    w.text(database, 'the database');
+  }
+  w.flag(versions !== undefined);
+  if (versions !== undefined) {
+    writeKeep(w, versions);
+  }
+  w.flag(atLeast !== undefined);
+  if (atLeast !== undefined) {
+    w.u64(atLeast);
+  }
+  w.flag(snapshots !== undefined);
+  if (snapshots !== undefined) {
+    w.flag(snapshots !== null);
+  }
+  if (snapshots) {
+    w.u64(snapshots.every);
+    writeKeep(w, snapshots.keep);
+    w.u64(snapshots.atLeast);
+  }
+  w.flag(apply);
+  return endFrame(w);
+}
+
 // What the server sends.
 
 /** What the server allows. */
@@ -302,6 +342,103 @@ export interface ProfileInfo {
   enabled: boolean;
 }
 
+/** Which versions a database keeps beyond the time for which it keeps every one. */
+export interface Snapshots {
+  /**
+   * The time between two snapshots in ms, an hour or more. Each is the version that was the newest
+   * at a multiple of this time since 1970 in UTC, so at each midnight for a day.
+   */
+  every: number;
+  /** How long a snapshot is kept in ms, or `'forever'`. */
+  keep: number | 'forever';
+  /** How many snapshots stay however old they are. */
+  atLeast: number;
+}
+
+/** Which old versions a database keeps. */
+export interface Retention {
+  /** How long every version is kept, in ms, or `'forever'`. */
+  versions: number | 'forever';
+  /** How many versions stay however old they are. */
+  atLeast: number;
+  /** Which versions older than that are kept, or `null` for none. */
+  snapshots: Snapshots | null;
+}
+
+/** The versions kept as snapshots. */
+export interface SnapshotsKept {
+  count: number;
+  /** When the oldest was committed, or `null` if there is none. */
+  since: Date | null;
+}
+
+/** A new retention. What is left out stays as it is. */
+export interface RetentionChange extends Partial<Retention> {
+  /** The database it is for. Left out, it is for every database, and those created later. */
+  database?: string;
+}
+
+/** What a retention does to one database. */
+export interface DatabaseRetention extends Retention {
+  name: string;
+  /** When the oldest version that is kept was committed, or `null` if none has ever been dropped. */
+  since: Date | null;
+  /** How many versions are kept, and how many are dropped. */
+  kept: number;
+  dropped: number;
+  /** The versions from before `since` that are kept as snapshots. `kept` does not count them. */
+  keptSnapshots: SnapshotsKept;
+}
+
+export interface RetentionReport {
+  databases: DatabaseRetention[];
+  /** The retention of databases created later, or `null` if the request named a database. */
+  later: Retention | null;
+}
+
+/** What the server's stored bytes are used for. */
+export interface Space {
+  groups: GroupSpace[];
+  databases: DatabaseSpace[];
+}
+
+/** The space of the databases that share storage. The sizes are in bytes, of one copy of the data. */
+export interface GroupSpace {
+  group: number;
+  /** Used by the newest version of each database. */
+  live: number;
+  /** Used by older versions alone. */
+  old: number;
+  /** Used by no version, but perhaps by transactions and uploads that are still open. */
+  unfinished: number;
+  /** Used by nothing. The server gives it back in time. */
+  dead: number;
+  /** Given back so far. */
+  givenBack: number;
+  /** When this was found, or `null` if the server has not looked yet. */
+  lookedAt: Date | null;
+  /** What keeps the server from giving space back now. */
+  heldBy: string | null;
+  /** The fault that has stopped the server from giving space back. */
+  stopped: string | null;
+}
+
+/** The space of one database. */
+export interface DatabaseSpace {
+  name: string;
+  /** The group it is in. */
+  group: number;
+  /** The bytes that its newest version uses. */
+  live: number;
+  retention: Retention;
+  /** How many versions are kept. */
+  versions: number;
+  /** When the oldest of them was committed, or `null` if none has ever been dropped. */
+  since: Date | null;
+  /** The versions from before `since` that are kept as snapshots. `versions` does not count them. */
+  keptSnapshots: SnapshotsKept;
+}
+
 export type Answer =
   | { kind: 'Welcome'; welcome: Welcome }
   | { kind: 'Ok' }
@@ -315,6 +452,8 @@ export type Answer =
   | { kind: 'Data'; bytes: Buffer }
   | { kind: 'Committed'; index: bigint }
   | { kind: 'Profiles'; profiles: ProfileInfo[] }
+  | { kind: 'Space'; space: Space }
+  | { kind: 'Retentions'; report: RetentionReport }
   | { kind: 'Error' | 'Ended' | 'Goodbye'; failure: Failure };
 
 /** How a frame's values are read. */
@@ -348,6 +487,84 @@ function limit(n: bigint): number {
 /** A time in ms, all ones for no limit. */
 function time(ms: number): number {
   return ms === 0xffff_ffff ? Infinity : ms;
+}
+
+const date = (ms: bigint): Date => new Date(limit(ms));
+
+function readRetention(from: BodyReader): Retention {
+  const [versions, atLeast] = [readKeep(from), limit(from.u64())];
+  const snapshots = from.flag()
+    ? { every: limit(from.u64()), keep: readKeep(from), atLeast: limit(from.u64()) }
+    : null;
+  return { versions, atLeast, snapshots };
+}
+
+function readKeep(from: BodyReader): number | 'forever' {
+  const keep = from.u64();
+  return keep === FOREVER ? 'forever' : limit(keep);
+}
+
+function readSnapshotsKept(from: BodyReader): SnapshotsKept {
+  const count = limit(from.u64());
+  from.u64(); // The number of the oldest one.
+  const since = date(from.u64());
+  return { count, since: count > 0 ? since : null };
+}
+
+function readSpace(from: BodyReader): Space {
+  const groups: GroupSpace[] = [];
+  for (let i = from.count(55); i > 0; i--) {
+    const group = from.u32();
+    from.u64(); // The first block that is still protected, which says nothing to an application.
+    groups.push({
+      group,
+      live: limit(from.u64()),
+      old: limit(from.u64()),
+      unfinished: limit(from.u64()),
+      dead: limit(from.u64()),
+      givenBack: limit(from.u64()),
+      lookedAt: from.flag() ? date(from.u64()) : null,
+      heldBy: from.flag() ? from.text() : null,
+      stopped: from.flag() ? from.text() : null,
+    });
+  }
+  const databases: DatabaseSpace[] = [];
+  for (let i = from.count(97); i > 0; i--) {
+    const name = from.text();
+    const group = from.u32();
+    from.u64(); // The log's length, and how much of it the server has looked at.
+    from.u64();
+    const live = limit(from.u64());
+    const retention = readRetention(from);
+    const since = readSince(from);
+    const versions = limit(from.u64());
+    databases.push({ name, group, live, retention, versions, since, keptSnapshots: readSnapshotsKept(from) });
+  }
+  return { groups, databases };
+}
+
+/** The number of the oldest version kept, which is 0 if none has been dropped, and its time. */
+function readSince(from: BodyReader): Date | null {
+  const oldest = from.u64();
+  const since = date(from.u64());
+  return oldest > 0n ? since : null;
+}
+
+function readRetentions(from: BodyReader): RetentionReport {
+  const databases: DatabaseRetention[] = [];
+  for (let i = from.count(77); i > 0; i--) {
+    const name = from.text();
+    const retention = readRetention(from);
+    databases.push({
+      name,
+      ...retention,
+      since: readSince(from),
+      kept: limit(from.u64()),
+      dropped: limit(from.u64()),
+      keptSnapshots: readSnapshotsKept(from),
+    });
+  }
+  return { databases, later: from.flag() ? readRetention(from) : null };
 }
 
 /** The message of a frame the server sent. */
@@ -426,6 +643,12 @@ export function decodeAnswer(raw: RawFrame, reading: Reading = DEFAULT_READING):
       answer = { kind: 'Profiles', profiles };
       break;
     }
+    case Kind.Space:
+      answer = { kind: 'Space', space: readSpace(from) };
+      break;
+    case Kind.Retentions:
+      answer = { kind: 'Retentions', report: readRetentions(from) };
+      break;
     case Kind.Error:
       answer = { kind: 'Error', failure: readFailure(from) };
       break;

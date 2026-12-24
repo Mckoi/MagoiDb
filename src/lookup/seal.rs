@@ -448,7 +448,7 @@ impl LookupService {
     }
 
     /// Step 5: journals the sealed version, held by `holder`, and starts copying it.
-    fn record_sealed(
+    pub(super) fn record_sealed(
         &mut self,
         block_id: u64,
         length: u64,

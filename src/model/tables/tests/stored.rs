@@ -8,8 +8,11 @@ use super::support::{Sim, conflict, setup_tables};
 use crate::engine::{self, RecordKey, Snapshot, Uploaded};
 use crate::model::tables::store::loaded;
 use crate::model::tables::{
-    Collations, Column, Db, Error, Index, MAX_INDEXED, Rejection, StoredBlob, Table, TableDef,
-    Type, Value,
+    Collations, Column, Db, Error, Index, KIND, MAX_INDEXED, Rejection, StoredBlob, Table,
+    TableDef, Type, Value,
+};
+use crate::test_support::{
+    client_cluster_with_lines, client_partition, client_settings, outlive_the_line,
 };
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -501,4 +504,42 @@ fn an_uploads_record_is_like_any_large_values() {
     let keys: Vec<RecordKey> = crate::model::tables::store::large_keys(&view, table.id());
     assert_eq!(keys.len(), 1);
     assert_eq!(Snapshot::len(&view, keys[0]).unwrap(), 700);
+}
+
+/// An upload that is too old is refused before the write's first edit, so the transaction
+/// goes on, and commits what else it wrote.
+#[test]
+fn an_upload_that_expired_changes_nothing() {
+    let c = client_cluster_with_lines("tables_stored_expired");
+    let engine = c.engine(client_settings());
+    let db = Db::new(&client_partition(&engine, "db", KIND)).unwrap();
+    let table = files(&db);
+    let old = Value::upload(upload(&db, &pattern(500)));
+    let mut tx = db.begin().unwrap();
+    let id = tx.insert(&table, &row("a", Value::Null)).unwrap();
+    tx.commit().unwrap();
+    outlive_the_line(&c);
+
+    let mut tx = db.begin().unwrap();
+    let expired = |err: &engine::Error| matches!(err, engine::Error::UploadExpired);
+    let rows = [row("b", Value::Null), row("c", old.clone())];
+    assert!(expired(&tx.insert_rows(&table, &rows).unwrap_err()));
+    assert!(expired(
+        &tx.update(&table, id, &[("data", old)]).unwrap_err()
+    ));
+    // A transaction with no changes commits nothing, and gives its base.
+    let base = tx.base();
+    assert_eq!(tx.commit().unwrap(), base);
+
+    let mut tx = db.begin().unwrap();
+    assert_eq!(tx.base(), base);
+    assert!(tx.insert_rows(&table, &rows).is_err());
+    tx.insert(&table, &row("d", Value::upload(upload(&db, b"new"))))
+        .unwrap();
+    tx.commit().unwrap();
+    let view = db.view().unwrap();
+    let names: Vec<_> = (view.rows(&table, 0).unwrap())
+        .map(|row| row.unwrap().1[0].clone())
+        .collect();
+    assert_eq!(names, [Value::text("a"), Value::text("d")]);
 }

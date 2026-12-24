@@ -169,6 +169,7 @@ fn every_other_outcome_has_its_code_and_flags() {
     let cases = [
         (rejected(CommitRejection::Stale), Code::Conflict, true),
         (rejected(CommitRejection::BaseTooOld), Code::Conflict, true),
+        (rejected(CommitRejection::Expired), Code::Expired, true),
         (
             rejected(CommitRejection::Superseded),
             Code::CommitRefused,
@@ -178,6 +179,11 @@ fn every_other_outcome_has_its_code_and_flags() {
             rejected(CommitRejection::WrongGroup),
             Code::CommitRefused,
             false,
+        ),
+        (
+            engine::Error::Partition(PartitionError::Reclaimed),
+            Code::Reclaimed,
+            true,
         ),
         (
             engine::Error::Partition(PartitionError::Unavailable),

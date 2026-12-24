@@ -100,10 +100,10 @@ pub(crate) fn run<E: Endpoint>(jobs: E, blocks: E, setup: WorkerSetup<ClusterBlo
 
 /// Runs one job: reopens the tree at the head, asks the function, and flushes a merged
 /// tree before answering, so that a log entry never names a root that cannot be read.
-fn evaluate<E: Endpoint, S: BlockStore>(
+fn evaluate<E: Endpoint>(
     clock: &E,
-    tree: &mut BTree<S>,
-    function: &mut dyn MergeFunction<S>,
+    tree: &mut BTree<ClusterBlockStore<E>>,
+    function: &mut dyn MergeFunction<ClusterBlockStore<E>>,
     job: &Proposal,
     timeout: Duration,
 ) -> Outcome {
@@ -119,7 +119,10 @@ fn evaluate<E: Endpoint, S: BlockStore>(
         Ok(Decision::Accept) => Outcome::Failed,
         Ok(Decision::Merge) => match tree.flush() {
             Ok(_) if late() => Outcome::Failed,
-            Ok(merged) => Outcome::Merged(merged.root().map(BlockKey::as_u128)),
+            Ok(merged) => Outcome::Merged {
+                root: merged.root().map(BlockKey::as_u128),
+                oldest: tree.store().written().oldest,
+            },
             Err(_) => Outcome::Failed,
         },
         Ok(Decision::Reject(reason)) => Outcome::Reject(reason),

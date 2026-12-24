@@ -37,7 +37,7 @@ The rustdoc describes each call, and the first comment of each file says what th
 
 ## Where the design is
 
-These plans are built, except that `reclaim-space-plan.md` is only partly built. Each plan's Implementation notes say where the code departs from it.
+These plans are built. Each plan's Implementation notes say where the code departs from it.
 
 | Part | Plan in `docs/` |
 | --- | --- |
@@ -84,7 +84,17 @@ These plans are built, except that `reclaim-space-plan.md` is only partly built.
 
 A set serves partitions of several groups in turn. `Tx::begin` and `Upload::begin` therefore tell the block client the partition's group (`begin_work`), and `commit` sends what the client reports with `written`. An upload's blocks were written by earlier work, so `Tx::adopt` tells the client to count them too (`take_over`). `.claude/rules/block-services.md` says why groups must be kept apart.
 
-An `Uploaded` holds no resource, and nothing marks its blocks as used. Whatever deletes blocks must therefore spare those of an upload that is not adopted yet. `ReclaimConfig::unfinished_for` says for how long.
+An `Uploaded` holds no resource, and nothing marks its blocks as used. They are protected for `ReclaimConfig::unfinished_for`. After that they may be deleted, and three checks keep a commit from using them:
+
+- `Tx::begin` notes the partition's line, which comes with the head. `Tx::adopt` refuses an upload from below it with `Error::UploadExpired`. That is an error of its own because a commit loop must not run it again.
+- `Tx::check_upload` asks the same without editing. A model that edits before it adopts must call it before its first edit, as `tables` does.
+- An upload that passes and expires later makes the commit `Expired`.
+
+### Versions that are dropped
+
+- A read that finds a block missing could mean a fault, or that the version has been dropped. `View::open` and `Tx::begin` give the block client a question to ask then (`ask_if_missing`): whether the version is before the partition's cut and is no snapshot (`Partition::is_reclaimed`). If so the error is `PartitionError::Reclaimed`, and otherwise the block store's `NotFound`.
+- For a transaction the answer is also yes if the oldest block that it wrote to is below the line, because it may be reading back a change of its own that is gone.
+- `Engine::give_back` removes the question from the client before another transaction gets it.
 
 ### `Snapshot` and `Edit`
 
@@ -101,7 +111,7 @@ An `Uploaded` holds no resource, and nothing marks its blocks as used. Whatever 
 - `LocalConfig::default()` has an empty registry, so it knows no partition type. A program passes `model::registry()`.
 - The shape is checked, or recorded in a new directory, before the lookup service opens. That service makes the directory `lookup/`, and `lookup/` without a shape file marks a target that was not finished.
 - At every start, `Engine::local` makes the names in its directory durable, whatever the settings say about syncing. The last start may have died before it did so. It also syncs the parent of each directory that it had to make for the system.
-- The sweeper starts after the services and stops before them (`.claude/rules/reclaim.md`). `LocalConfig::reclaim` holds its settings, and `Engine::local` copies two of them to the lookup service. With `enabled` off there is no sweeper, and no group's line moves.
+- The sweeper starts after the services and stops before them (`.claude/rules/reclaim.md`). `LocalConfig::reclaim` holds its settings, and `Engine::local` copies four of them to the lookup service. With `enabled` off there is no sweeper, and no group's line moves. `engine/sweeper.rs` has what asks it, `Engine::space` and `change_retention` among them. A connector says where it is (`Connector::sweeper`).
 - `Engine::local` accepts a shape that is not whole. Such a system cannot be reshaped.
 
 ## Rules for the reshape
@@ -110,7 +120,8 @@ An `Uploaded` holds no resource, and nothing marks its blocks as used. Whatever 
 - **The shape file is written last**, once the target has been read back and every name in it is durable. A target that was not finished is then refused, by `Engine::local` and by another reshape.
 - The target's `lookup/` is made durable before anything else is written. Without that name, `Engine::local` would take the rest for a new system.
 - Refuse as much as possible before anything is written. Examples are a running source, a target that is not empty, and a journal that does not fit the source's shape.
-- A block's sealed file is copied only if it passes its check and is the version in the journal. If no server has such a file, the target gets the union of the block's open files, as a seal does.
+- A block's sealed file is copied only if it passes its check, and the version in the journal goes first. If no server has that one, the target gets the union of the block's open files, as a seal does. If that is incomplete or there is none, it gets the longest sound sealed file of another version, and the target's journal names that version. This happens to a system stopped during a rewrite (`.claude/rules/block-services.md`).
+- A block that was freed is not copied, and a file of it that a server still has is left behind.
 - Of a partition, the target gets the most advanced log, and at least a majority of the members must have a sound one. A member whose old entries are missing or damaged counts as having none.
 - An open block without a file on any server is not an error, because the lookup service creates blocks before a client writes to them. A partition that never had a primary may also have few logs or none.
 - When you add a file to a server's directory, teach the reshape about it, since it copies only the files that it knows. The same goes for a journal record that names servers, because the target's servers are not the source's.

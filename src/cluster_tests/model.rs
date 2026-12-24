@@ -3,28 +3,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use super::support::{aging, wait_until_sealed, write_some};
+use super::support::{aging, tell, wait_until_sealed, write_some};
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig};
 use crate::lookup::{JOURNAL_FILE, LookupConfig, Record, read_journal};
 use crate::test_support::{
-    CRASH_ONE_IN, Rng, SimCluster, block_of, locate, read_from, sim_client_config,
+    CRASH_ONE_IN, Rng, SimCluster, ask, block_of, locate, read_from, sim_client_config,
     sim_lookup_config, single_lookup_config, tiny_server_config,
 };
 use crate::transport::sim::{START, SimConfig, SimEndpoint};
-use crate::wire::{NodeId, Time};
+use crate::wire::runs::{pieces, runs_from_ids};
+use crate::wire::{AllocId, BlockState, Message, NodeId, Time};
 
 /// The model test of the block services: rounds of writes and reads on a network that
 /// drops, delays, duplicates and reorders frames, while servers stop and restart, up
 /// to two of the four at a time, and the lookup service restarts part way through the
 /// seals and repairs a round sets off. Every service also crashes now and then, losing
 /// the unsynced tails of its files or keeping them, and starts again at once.
-/// After every round, each key a write returned reads back the same bytes from every
-/// running server in its block's set, whether the block is open, being sealed or
-/// sealed.
+/// Meanwhile some keys are given up, and the lookup service is asked to rewrite or delete
+/// the blocks that held them.
+/// After every round, each key that a write returned and that was not given up reads back
+/// the same bytes from every running server in its block's set, whether the block is open,
+/// being sealed, sealed or being rewritten.
 #[test]
 fn the_model_with_faults() {
     let mut rounds_with_two_down = 0;
+    let (mut rewritten, mut freed) = (0, 0);
     for seed in 0..8u64 {
         let server = tiny_server_config();
         let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN);
@@ -107,6 +111,7 @@ fn the_model_with_faults() {
                 c.network.run_for(Duration::from_millis(rest));
             }
             check_everywhere(&c, &probe, &model, &down, &context);
+            give_back(&probe, &mut rng, &mut model, &writes);
         }
 
         // With every server back, every block ends sealed on every server in its set.
@@ -123,16 +128,26 @@ fn the_model_with_faults() {
         }
         check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
         c.network.run_for(Duration::from_secs(1));
-        assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
+        assert!(
+            writes.len() > 50,
+            "seed {seed}: only {} writes",
+            writes.len()
+        );
         assert!(stops > 0, "seed {seed}: no server stopped");
         eprintln!(
-            "seed {seed}: {stops} stops, {lookup_restarts} lookup restarts, {} writes kept, {failed_writes} failed, {} blocks, {:?}",
+            "seed {seed}: {} writes, {stops} stops, {lookup_restarts} lookup restarts, {} kept, {failed_writes} failed, {} blocks, {:?}",
+            writes.len(),
             model.len(),
             blocks.len(),
             c.network.stats()
         );
         check_lines(&c, &writes, &format!("seed {seed}"));
+        let given = given_back(&c, &format!("seed {seed}"));
+        rewritten += given.0;
+        freed += given.1;
     }
+    assert!(rewritten > 0 && freed > 0);
+    eprintln!("{rewritten} blocks rewritten and {freed} freed");
     assert!(rounds_with_two_down > 0);
     eprintln!("{rounds_with_two_down} rounds with two servers down");
 }
@@ -147,12 +162,14 @@ const CRASH_ONE_IN_SINGLE: u64 = 150;
 /// with the preset's heartbeat timeout. The server and the lookup service crash at
 /// random, losing the unsynced tails of their files or keeping them, and start again
 /// at once; the lookup service also restarts part way through rounds. After every
-/// round each key a write returned reads back the same bytes from the server, and at
+/// round each key a write returned and that was not given up, as in the test above, reads
+/// back the same bytes from the server, and at
 /// the end every block is sealed. With one copy no other server can hide a lost
 /// write.
 #[test]
 fn the_model_in_the_single_shape() {
     let mut crashes = 0;
+    let (mut rewritten, mut freed) = (0, 0);
     for seed in 0..6u64 {
         let server = tiny_server_config();
         let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN_SINGLE);
@@ -225,6 +242,7 @@ fn the_model_in_the_single_shape() {
                 c.network.run_for(Duration::from_millis(rest));
             }
             check_everywhere(&c, &probe, &model, &[], &context);
+            give_back(&probe, &mut rng, &mut model, &writes);
         }
         c.network.run_for(Duration::from_secs(5));
         let blocks: BTreeSet<u64> = model
@@ -236,17 +254,27 @@ fn the_model_in_the_single_shape() {
         }
         check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
         c.network.run_for(Duration::from_secs(1));
-        assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
+        assert!(
+            writes.len() > 50,
+            "seed {seed}: only {} writes",
+            writes.len()
+        );
         let stats = c.network.stats();
         crashes += stats.power_losses + stats.process_crashes;
         eprintln!(
-            "seed {seed}: {} writes kept, {failed_writes} failed, {unavailable_reads} reads asked again, {} blocks, {stats:?}",
+            "seed {seed}: {} writes, {} kept, {failed_writes} failed, {unavailable_reads} reads asked again, {} blocks, {stats:?}",
+            writes.len(),
             model.len(),
             blocks.len(),
         );
         check_lines(&c, &writes, &format!("seed {seed}"));
+        let given = given_back(&c, &format!("seed {seed}"));
+        rewritten += given.0;
+        freed += given.1;
     }
     assert!(crashes > 0, "no service crashed");
+    assert!(rewritten > 0 && freed > 0);
+    eprintln!("{rewritten} blocks rewritten and {freed} freed");
 }
 
 /// A recorded run, which must go exactly as it did, frame for frame. A change that alters
@@ -290,6 +318,89 @@ fn a_cluster_run_matches_the_recorded_baseline() {
         ),
         (5711, 890, 21, 27, 850)
     );
+}
+
+/// Gives up some keys of `model`, now and then every key of a block, and asks for some of
+/// the sealed blocks to be rewritten with only what is left. It waits for no answer.
+fn give_back(
+    probe: &SimEndpoint,
+    rng: &mut Rng,
+    model: &mut BTreeMap<u128, Vec<u8>>,
+    writes: &[(Time, u32, u64)],
+) {
+    let of = |key: u128| block_of(BlockKey::from_u128(key));
+    model.retain(|_, _| !rng.one_in(30));
+    let blocks: BTreeSet<u64> = writes.iter().map(|w| w.2).collect();
+    if !blocks.is_empty() && rng.one_in(4) {
+        let all = *blocks
+            .iter()
+            .nth(rng.below(blocks.len() as u64) as usize)
+            .unwrap();
+        model.retain(|&key, _| of(key) != all);
+    }
+    for block in blocks {
+        if rng.one_in(2) {
+            continue;
+        }
+        let kept = (model.keys()).filter(|&&key| of(key) == block);
+        let keep = runs_from_ids(kept.map(|&key| AllocId::from_u128(key).local()));
+        // A block that was deleted is not located, and there is nothing left of it to ask.
+        let Some(BlockState::Sealed { length, checksum }) = state_of(probe, block) else {
+            continue;
+        };
+        for keep in pieces(&keep) {
+            let message = Message::Rewrite {
+                block_id: block,
+                length,
+                checksum,
+                keep,
+            };
+            tell(probe, NodeId::LOOKUP, message);
+        }
+    }
+}
+
+/// The block's state, or `None` if the lookup service does not know it.
+fn state_of(probe: &SimEndpoint, block_id: u64) -> Option<BlockState> {
+    match ask(probe, NodeId::LOOKUP, Message::Locate { block_id }) {
+        Message::Located { state, .. } => Some(state),
+        Message::NotFound => None,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// How often the journal gives a sealed block a new version, and how many blocks it frees.
+/// No server may still have a file of those. The services are stopped.
+fn given_back(c: &SimCluster, context: &str) -> (usize, usize) {
+    let path = c.dir().join("lookup").join(JOURNAL_FILE);
+    let mut versions = BTreeMap::new();
+    let mut rewritten = 0;
+    let mut freed = BTreeSet::new();
+    for record in read_journal(&path).unwrap().0 {
+        match record {
+            Record::Sealed {
+                block_id, length, ..
+            } => {
+                let before = versions.insert(block_id, length);
+                rewritten += usize::from(before.is_some_and(|before| length < before));
+            }
+            Record::Freed { block_id } => {
+                freed.insert(block_id);
+            }
+            _ => {}
+        }
+    }
+    for i in 0..c.servers.len() {
+        for entry in std::fs::read_dir(c.server_dir(i)).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let block = name
+                .get(..16)
+                .and_then(|id| u64::from_str_radix(id, 16).ok());
+            let is_freed = block.is_some_and(|block| freed.contains(&block));
+            assert!(!is_freed, "{name} on server {i}: {context}");
+        }
+    }
+    (rewritten, freed.len())
 }
 
 /// `lookup` with two groups, blocks sealed after 1.5 seconds, and lines that follow half a

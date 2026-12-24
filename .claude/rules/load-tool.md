@@ -20,7 +20,7 @@ The first comment of `main.rs` lists the scenarios and the options. The first co
 ## Two kinds of system
 
 - **The tool's own cluster** (`cluster.rs`) runs the scenarios of `scenarios.rs`: those of `all`, and `write-data`, `read-data` and `settle`. The tool opens each service itself and reads its counters.
-- **A system made with `Engine::local`** runs five scenarios, each in a file of its own: `tables`, `tables-writers` (`writers.rs`), `catch-up-reads` (`catch_up.rs`), `index-build` (`build.rs`) and `sql-costs`. These measure the calls of the table model, and print no counters.
+- **A system made with `Engine::local`** runs seven scenarios, each in a file of its own: `tables`, `tables-writers` (`writers.rs`), `clearing`, `history`, `catch-up-reads` (`catch_up.rs`), `index-build` (`build.rs`) and `sql-costs`. These measure the calls of the table model, and print no counters.
 - `sync-probe` (`probe.rs`) starts no system. It only appends to files and syncs them.
 
 `--servers N` sets the shape of both kinds: N servers of each kind, N copies of each block and N members of each partition.
@@ -50,13 +50,27 @@ A read of a data set just written comes from the operating system's page cache, 
 - After each run it prints the height of the first partition's tree. A flush writes at least one block for each level, so read the number of block syncs for each commit against the height.
 - With `--sweep S`, the run also says how many versions the sweeper was behind when the clients stopped, and how long it took to catch up.
 
+### `clearing`
+
+- It compares settings of the sweeper on the same work, each on a new system. Blocks are protected for seconds and not for a day, so that they are cleared at the rate at which they are written, as in a system that has run for days.
+- The sweeper looks, adds up and checks every few seconds there, and once a minute, an hour and a day by default. So the cost it shows is higher than a real system's.
+- The bytes written to the disk come from `/proc/self/io`, so they are 0 on Windows.
+
+### `history`
+
+- It sets the system's clock forward by an hour after each hour's commits (`Engine::advance_clock`), so that months of hourly periods and daily passes take minutes. The sweeper's intervals are the defaults, but for `look_every`, which is a real wait.
+- The clock may only jump while nothing is under way, since every timeout ends at once. So there is one client, and the tool waits for the sweeper after each hour. The shape should be single (`--servers 1`), where no server can be taken for lost.
+- The time of a look is measured from outside, with a poll each millisecond. `Engine::space` is answered during a look too, and its report is new before the daily check has begun. So the tool ends each measurement with a question that the sweeper takes up only between two looks (`Engine::try_retention`). The bytes read are the process's `rchar`, so they include what the block servers read, and what came from the system's cache.
+- `--snapshots` gives the window a rule for snapshots, and `--more-days` says how many days follow. With `--days` a little above `--keep-days` and many more days, the snapshots come one by one, as in a system that runs for a year. With many `--days` they are all made in the first clean-up.
+- At the end it stops the system and starts it again, twice. The sweeper's clock is set forward at once. The first look after a start adds nothing up, because the sums are in the group's file, so the look an hour later is timed too. Before the second start the system's cache is emptied of the files (`dd iflag=nocache`), on Linux alone.
+
 ### The cost of reads for the SQL planner
 
 `sql-costs` measures single reads through the public calls of `tables`. To time a whole statement with a plan that the planner did not choose, use the ignored tests of `src/sql/tests/costs.rs` instead. Only the crate's own tests can force a choice (`Choices`).
 
 ## Traps
 
-- **There is no sweeper without `--sweep`**, on either kind of system. A system made with `LocalConfig::default()` has one, so turn it on to measure what an application gets.
+- **There is no sweeper without `--sweep`**, on either kind of system, but for `clearing`, which starts its own. A system made with `LocalConfig::default()` has one, so turn it on to measure what an application gets.
 - `timed` has each client make one call before the clock starts, so that its first contact with the services is not in the numbers.
 - The block clients of the tool's own cluster have no cache, so that every read goes to a server. Those of an `Engine::local` system have one.
 - `take_counters` returns each service's counters since the last call, and sets them to zero. `timed` takes a function that runs just before the clock starts: call `reset_counters` there.
@@ -88,6 +102,7 @@ These plans say why each scenario was made, and hold its numbers:
 | --- | --- |
 | Those of `scenarios.rs` | `service-throughput-plan.md` |
 | `tables`, `tables-writers` | `table-model-plan.md` |
+| `clearing`, `history` | `reclaim-space-plan.md` |
 | `catch-up-reads`, `index-build` | `schema-change-plan.md` |
 | `sql-costs` | `sql-counts-plan.md`, section 9 |
 | `sync-probe`, and `--sync-thread` | `sync-thread-plan.md` |

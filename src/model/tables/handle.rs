@@ -681,7 +681,7 @@ impl<C: Connector> Tx<C> {
         // The table's id is given out by the first edit; nothing below depends on it.
         let shape = schema.shape(0).cutting_at(self.db.chunk_max);
         let indexes = Ix::all(0, &schema, collations)?;
-        let storable = Storable::of(&schema, self.db.partition());
+        let storable = Storable::of(&schema, &self.tx);
         let mut chunks = shape.new_chunks();
         let mut large = Vec::new();
         let mut keys: Vec<Vec<(Vec<Value>, u64)>> = indexes.iter().map(|_| Vec::new()).collect();
@@ -1055,7 +1055,7 @@ impl<C: Connector> Tx<C> {
         if news.is_empty() {
             return Ok(Vec::new());
         }
-        let storable = Storable::of(&table.schema, self.db.partition());
+        let storable = Storable::of(&table.schema, &self.tx);
         for values in &news {
             storable.check(&table.schema, values.iter().enumerate())?;
         }
@@ -1219,7 +1219,7 @@ impl<C: Connector> Tx<C> {
         positions: &[usize],
         rows: &[(u64, Stored, &[Value])],
     ) -> Result<(), engine::Error> {
-        let storable = Storable::of(&table.schema, self.db.partition());
+        let storable = Storable::of(&table.schema, &self.tx);
         for (_, _, values) in rows {
             let given = positions.iter().copied().zip(*values);
             storable.check(&table.schema, given)?;
@@ -2091,47 +2091,51 @@ fn key_at<S: Snapshot>(
 /// What a table's schema and its partition let a write store: asked before any edit, and before
 /// anything reads a value for an index.
 struct Storable<'a, C: Connector> {
-    partition: &'a Partition<C>,
+    tx: &'a engine::Tx<C>,
     /// Whether an index names each slot.
     indexed: Vec<bool>,
 }
 
 impl<'a, C: Connector> Storable<'a, C> {
-    fn of(schema: &Schema, partition: &'a Partition<C>) -> Self {
+    fn of(schema: &Schema, tx: &'a engine::Tx<C>) -> Self {
         let mut indexed = vec![false; schema.slots.len()];
         for &p in schema.indexes.iter().flat_map(|index| &index.positions) {
             indexed[p] = true;
         }
-        Self { partition, indexed }
+        Self { tx, indexed }
     }
 
     /// Refuses, among `values`, each with its slot, one too long for an index that names its
     /// column ([`Error::TooLongToIndex`]), and one whose bytes are not in memory that is no upload
-    /// for this partition, or whose column an index names ([`Error::NotStorable`]).
+    /// for this partition, or whose column an index names ([`Error::NotStorable`]). An upload
+    /// that is too old is refused with [`engine::Error::UploadExpired`].
     fn check<'v>(
         &self,
         schema: &Schema,
         values: impl Iterator<Item = (usize, &'v Value)>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), engine::Error> {
         for (p, value) in values {
             let indexed = self.indexed[p];
             let why = match value {
                 Value::Stored(_) if indexed => "an index names it",
                 Value::Stored(blob) => match blob.uploaded() {
                     None => "it is a reference, and no upload",
-                    Some(uploaded) if uploaded.is_of(self.partition) => continue,
+                    Some(uploaded) if uploaded.is_of(self.tx.partition()) => {
+                        self.tx.check_upload(uploaded)?;
+                        continue;
+                    }
                     Some(_) => "it was uploaded for another partition",
                 },
                 value => {
                     let len = value.string_bytes().map_or(0, |bytes| bytes.len() as u64);
                     if indexed && len > MAX_INDEXED {
-                        return Err(Error::TooLongToIndex { len });
+                        return Err(Error::TooLongToIndex { len }.into());
                     }
                     continue;
                 }
             };
             let column = schema.slots[p].column.name().to_string();
-            return Err(Error::NotStorable { column, why });
+            return Err(Error::NotStorable { column, why }.into());
         }
         Ok(())
     }

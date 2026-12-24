@@ -25,6 +25,9 @@ pub(super) enum JobKind {
     Check,
     /// Scrubbing a sealed file in place, `<block>.sealed`. It has no file of its own.
     Scrub,
+    /// Writing a sealed file that holds less than the one in place, under
+    /// `<block>.<job>.build`.
+    Rewrite,
 }
 
 /// A job for the disk worker.
@@ -221,6 +224,7 @@ impl<H: WorkerHost> BlockServer<H> {
                 JobKind::Build => self.built(job.block_id, id, answer, now, out),
                 JobKind::Check => self.checked(job.block_id, id, answer, out),
                 JobKind::Scrub => self.scrubbed(job.block_id, id, answer),
+                JobKind::Rewrite => self.rewritten(job.block_id, id, answer, out),
             }
         }
         self.hand_over(now, out);
@@ -262,7 +266,7 @@ impl<H: WorkerHost> BlockServer<H> {
     /// The job's temporary file, if it has one.
     fn temp_of(&self, id: u64, job: &DiskJob) -> Option<std::path::PathBuf> {
         let extension = match job.kind {
-            JobKind::Build => BUILD_EXTENSION,
+            JobKind::Build | JobKind::Rewrite => BUILD_EXTENSION,
             JobKind::Check => FETCH_EXTENSION,
             JobKind::Scrub => return None,
         };

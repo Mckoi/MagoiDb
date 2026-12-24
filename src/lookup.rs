@@ -14,7 +14,9 @@
 //! starts.
 //!
 //! It also coordinates every seal (see [`seal`]) and repairs sealed blocks whose
-//! servers are lost. And it keeps the table of partitions (see [`partitions`]):
+//! servers are lost. It has sealed blocks rewritten or deleted when part or all of what they
+//! hold is no longer used (see [`rewrite`]). And it keeps the table of partitions (see
+//! [`partitions`]):
 //! it creates them on partition servers, and names each one's primary. Block servers register when they start and then send heartbeats.
 //! A server not heard from for `heartbeat_timeout` is lost: it gets no new blocks, its
 //! open blocks are sealed, and its place in each sealed block's set is taken by
@@ -26,11 +28,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
-use crate::wire::{BlockState, ListedBlock, Message, NO_GROUP, NodeId, Time};
+use crate::wire::{BlockState, Keep, ListedBlock, Message, NO_GROUP, NodeId, Retention, Time};
 
 mod journal;
 mod line;
 mod partitions;
+mod retention;
+mod rewrite;
 mod seal;
 
 use journal::Journal;
@@ -38,6 +42,7 @@ pub(crate) use journal::{Record, framed, read as read_journal};
 use line::Lines;
 pub(crate) use partitions::{PartitionSummary, majority};
 use partitions::{Partitions, Promised};
+use rewrite::Rewrites;
 use seal::Seal;
 
 /// Settings of the lookup service.
@@ -73,13 +78,26 @@ pub struct LookupConfig {
     pub unfinished_for: Option<Duration>,
     /// How often a new line is picked.
     pub line_every: Duration,
+    /// The retention of new partitions, until an administrator sets one for them. The journal
+    /// holds that one, and it wins over this from then on.
+    pub retention: Retention,
+    /// The shortest window that a retention may have. A transaction reads its base until it
+    /// commits, so its base must be kept for as long as a transaction may take.
+    pub shortest_window: Duration,
+    /// How far apart the snapshots of a retention must be at least.
+    pub closest_snapshots: Duration,
+    /// The bytes a second that a server reads of the sealed files it rewrites, on average.
+    /// After a file of `n` bytes, the server's next rewrite starts `n / rewrite_rate`
+    /// seconds later.
+    pub rewrite_rate: u64,
 }
 
 impl Default for LookupConfig {
     /// Three copies of each block, a pool of two, a 10-second heartbeat timeout, a
     /// 30-second seal timeout, a retry a second, a synced journal, three members for
     /// each partition and one group. A block is open for 10 minutes at the most. No line
-    /// moves, and one would be picked every hour.
+    /// moves, and one would be picked every hour. Every version is kept, and a window must be
+    /// 24 hours at least, and snapshots an hour apart. A server rewrites 16 MiB a second.
     fn default() -> Self {
         Self {
             replication: 3,
@@ -93,6 +111,10 @@ impl Default for LookupConfig {
             max_open_age: Duration::from_secs(600),
             unfinished_for: None,
             line_every: Duration::from_secs(3600),
+            retention: Retention::default(),
+            shortest_window: Duration::from_secs(24 * 3600),
+            closest_snapshots: Duration::from_secs(3600),
+            rewrite_rate: 16 << 20,
         }
     }
 }
@@ -114,6 +136,18 @@ impl LookupConfig {
         }
         if self.line_every.is_zero() {
             return Err("line_every must be longer than zero");
+        }
+        if matches!(self.retention.versions, Keep::For(window) if window < self.shortest_window) {
+            return Err("the window of new partitions is shorter than shortest_window");
+        }
+        if self.closest_snapshots.is_zero() {
+            return Err("closest_snapshots must be longer than zero");
+        }
+        if (self.retention.snapshots).is_some_and(|s| s.every < self.closest_snapshots) {
+            return Err("the snapshots of new partitions are closer than closest_snapshots");
+        }
+        if self.rewrite_rate == 0 {
+            return Err("rewrite_rate must be at least 1");
         }
         Ok(())
     }
@@ -192,9 +226,10 @@ pub struct LookupService {
     needs_repair: BTreeSet<u64>,
     /// For each lost server being replaced, by block: the server taking its place.
     replacing: BTreeMap<(u64, NodeId), NodeId>,
+    rewrites: Rewrites,
     last_repair: Option<Time>,
-    /// The last stamp issued. `Freeze`, `Fetch` and `Drop` go out with a stamp as
-    /// their request id, and replies echo it. Stamps grow with the time, so they keep
+    /// The last stamp issued. `Freeze`, `Fetch`, `Rewrite` and `Drop` go out with a stamp
+    /// as their request id, and replies echo it. Stamps grow with the time, so they keep
     /// growing across a restart of the service.
     last_stamp: u64,
     /// The stamp issued when the service started.
@@ -256,6 +291,7 @@ impl LookupService {
             seals: BTreeMap::new(),
             needs_repair: BTreeSet::new(),
             replacing: BTreeMap::new(),
+            rewrites: Rewrites::default(),
             last_repair: None,
             last_stamp: 0,
             start_stamp: 0,
@@ -309,6 +345,8 @@ impl LookupService {
     fn replay(&mut self, record: Record) {
         match record {
             Record::PartitionCreated { .. }
+            | Record::RetentionSet { .. }
+            | Record::CutMoved { .. }
             | Record::EpochStarted { .. }
             | Record::PrimaryAppointed { .. }
             | Record::PartitionMembers { .. } => self.partitions.replay(&record),
@@ -364,6 +402,9 @@ impl LookupService {
                     block.holders.clear();
                     block.previous = None;
                 }
+            }
+            Record::Freed { block_id } => {
+                self.blocks.remove(&block_id);
             }
             Record::CopyHeld { block_id, server } => {
                 if let Some(block) = self.blocks.get_mut(&block_id) {
@@ -609,7 +650,7 @@ impl LookupService {
 
     /// Records a server and compares the blocks it holds with the journal: a sealed
     /// copy it holds is noted, one it lacks or holds in another version is repaired,
-    /// and a block whose set it is not in is dropped.
+    /// and a block that was freed, or whose set it is not in, is dropped.
     fn register_server(
         &mut self,
         server: NodeId,
@@ -632,8 +673,11 @@ impl LookupService {
         let mut adopt = Vec::new();
         for (&block_id, &state) in &held {
             let Some(block) = self.blocks.get(&block_id) else {
-                // Unknown to the journal: never dropped, in case the journal is the
+                // One the journal never knew is not dropped, in case the journal is the
                 // one at fault.
+                if self.was_freed(block_id) {
+                    self.drop_freed(server, block_id, now, out);
+                }
                 continue;
             };
             let sealing_copy = match state {
@@ -803,10 +847,28 @@ impl Service for LookupService {
                 self.on_appointed(from, *partition_id, *epoch);
                 None
             }
-            Message::LineMoved { partition_id, line } => {
-                self.on_line_moved(*partition_id, *line);
+            Message::LineMoved {
+                partition_id,
+                line,
+                cut,
+            } => {
+                self.on_line_moved(*partition_id, *line, *cut);
                 None
             }
+            Message::SetRetention {
+                name,
+                retention,
+                only_check,
+            } => self.set_retention(name.as_deref(), *retention, *only_check),
+            Message::GetRetention { name } => Some(self.retention(name.as_deref())),
+            Message::MoveCut {
+                partition_id,
+                cut,
+                retention,
+                added,
+                drop_before,
+            } => self.move_cut(*partition_id, *cut, *retention, added.clone(), *drop_before),
+            Message::GetSnapshots { name } => Some(self.snapshots(name)),
             Message::Ping { token } => Some(Message::Pong { token: *token }),
             Message::RequestSeal { block_id } => {
                 if self.in_pool(*block_id) {
@@ -851,6 +913,29 @@ impl Service for LookupService {
                 self.on_fetched(from, *block_id, *length, *checksum, now, out);
                 None
             }
+            Message::Rewrite {
+                block_id,
+                length,
+                checksum,
+                keep,
+            } => {
+                let (request, version) = (envelope.request_id, (*length, *checksum));
+                self.on_rewrite(from, request, *block_id, version, keep.clone(), now, out);
+                None
+            }
+            Message::RewriteEnded {
+                block_id,
+                length,
+                checksum,
+                end,
+            } if self.is_fresh(from, *block_id, envelope.request_id) => {
+                self.on_rewrite_ended(from, *block_id, (*length, *checksum), *end, now, out);
+                None
+            }
+            Message::Dropped { block_id } => {
+                self.on_dropped(from, *block_id, envelope.request_id);
+                None
+            }
             Message::FetchFailed {
                 block_id,
                 source,
@@ -874,12 +959,14 @@ impl Service for LookupService {
         self.drive_seals(now, out);
         self.drive_partitions(now, out);
         self.drive_lines(now, out);
+        self.drive_rewrites(now, out);
         if self
             .last_repair
             .is_none_or(|t| now >= t.after(self.config.retry_interval))
         {
             self.last_repair = Some(now);
             self.repair(now, out);
+            self.repeat_drops(now, out);
         }
     }
 }

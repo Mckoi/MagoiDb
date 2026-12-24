@@ -12,6 +12,9 @@
 //! and the others *fetch* a copy. A server keeps answering reads from its open file
 //! until its sealed file is in place.
 //!
+//! A sealed file is later replaced by a smaller one, or deleted, when part or all of it is
+//! no longer used (see `rewrite`).
+//!
 //! The server registers with the lookup service when it starts and then sends it a
 //! heartbeat every `heartbeat_interval`.
 //!
@@ -42,6 +45,7 @@ mod disk;
 mod jobs;
 mod open;
 mod reads;
+mod rewrite;
 mod scrub;
 mod seal;
 mod sealed;
@@ -49,6 +53,7 @@ mod sealed;
 use jobs::Disk;
 use open::{OpenBlock, UNKNOWN_GROUP};
 use reads::Reads;
+use rewrite::Rewrites;
 use scrub::{Scrub, ToScrub};
 use seal::{BuildJob, FetchJob};
 use sealed::SealedBlock;
@@ -224,9 +229,12 @@ pub struct BlockServer<H: WorkerHost> {
     builds: BTreeMap<u64, BuildJob>,
     /// Sealed files this server is copying from another.
     fetches: BTreeMap<u64, FetchJob>,
+    /// Sealed files this server is replacing with smaller ones.
+    rewrites: Rewrites,
     /// The sealed files found at startup, which the disk worker checks whole.
     scrub: Scrub,
-    /// For each block, the stamp of the latest `Freeze`, `Fetch` or `Drop` acted on.
+    /// For each block, the stamp of the latest `Freeze`, `Fetch`, `Rewrite` or `Drop`
+    /// acted on.
     /// The lookup service stamps them in the order it decides them, so an older one
     /// that arrives late is ignored: a late `Drop` never deletes a copy a later `Fetch`
     /// asked for, and a late `Fetch` of an old version never starts after a `Freeze`.
@@ -471,6 +479,7 @@ impl<H: WorkerHost> BlockServer<H> {
             syncing: Vec::new(),
             builds: BTreeMap::new(),
             fetches: BTreeMap::new(),
+            rewrites: Rewrites::default(),
             scrub: Scrub {
                 waiting,
                 ..Scrub::default()
@@ -760,8 +769,8 @@ impl<H: WorkerHost> BlockServer<H> {
             .collect()
     }
 
-    /// Whether a `Freeze`, `Fetch` or `Drop` stamped `stamp` is at least as new as the
-    /// last one acted on for the block. Repeats of the same one are acted on again.
+    /// Whether a `Freeze`, `Fetch`, `Rewrite` or `Drop` stamped `stamp` is at least as new
+    /// as the last one acted on for the block. Repeats of the same one are acted on again.
     fn in_order(&mut self, block_id: u64, stamp: u64) -> bool {
         let last = self.order.entry(block_id).or_insert(0);
         if stamp < *last {
@@ -794,15 +803,22 @@ impl<H: WorkerHost> BlockServer<H> {
             .count()
     }
 
-    /// Deletes a block that the lookup service says this server is not in the set for.
-    fn drop_block(&mut self, block_id: u64) {
+    /// Deletes a block, as the lookup service asks. Returns whether both its files are
+    /// gone. One may stay if another program holds it open. The lookup service then hears
+    /// nothing, and asks again.
+    fn drop_block(&mut self, block_id: u64) -> bool {
         self.remove_build(block_id);
         self.abandon_fetch(block_id);
+        self.abandon_rewrite(block_id);
         self.open_sealed.forget(block_id);
-        if self.blocks.remove(&block_id).is_some() {
-            let _ = std::fs::remove_file(self.open_path(block_id));
-            let _ = std::fs::remove_file(self.sealed_path(block_id));
-        }
+        // Its file is closed here, before it is deleted.
+        self.blocks.remove(&block_id);
+        [self.open_path(block_id), self.sealed_path(block_id)]
+            .iter()
+            .all(|path| match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == io::ErrorKind::NotFound,
+            })
     }
 }
 
@@ -1030,8 +1046,20 @@ impl<H: WorkerHost> Service for BlockServer<H> {
                 None
             }
             Message::Drop { block_id } if from_lookup => {
-                if self.in_order(*block_id, envelope.request_id) {
-                    self.drop_block(*block_id);
+                let block_id = *block_id;
+                (self.in_order(block_id, envelope.request_id) && self.drop_block(block_id))
+                    .then_some(Message::Dropped { block_id })
+            }
+            Message::Rewrite {
+                block_id,
+                length,
+                checksum,
+                keep,
+            } if from_lookup => {
+                let stamp = envelope.request_id;
+                if self.in_order(*block_id, stamp) {
+                    let version = (*length, *checksum);
+                    self.rewrite(from, stamp, *block_id, version, keep.clone(), now, out);
                 }
                 None
             }
@@ -1062,6 +1090,7 @@ impl<H: WorkerHost> Service for BlockServer<H> {
                 if self.register_from == u64::MAX {
                     self.register_from = request;
                 }
+                self.abandon_rewrites();
                 let blocks = self.held_blocks();
                 out.send(self.lookup, request, Message::RegisterServer { blocks });
             }

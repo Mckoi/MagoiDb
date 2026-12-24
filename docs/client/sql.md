@@ -228,7 +228,7 @@ let tables::Value::Stored(blob) = &result.rows()[0][1] else { panic!("a large va
 assert_eq!(tx.open_stored(blob)?.len(), 100_000);
 ```
 
-- **An upload can only be stored.** It must be the whole value of a column in `VALUES` or `SET`, for a BLOB column that no index names. Anywhere else it is rejected with `Invalid`, since the value would have to be in memory.
+- **An upload can only be stored.** It must be the whole value of a column in `VALUES` or `SET`, for a BLOB column that no index names. Anywhere else it is rejected with `Invalid`, since the value would have to be in memory. One that began more than a day ago is refused with `Db(engine::Error::UploadExpired)`, and the transaction remains usable ([`tables.md`](tables.md), section 4).
 - **`by_reference`** makes a query return each large value of a BLOB column (one over 255 bytes, or stored by an upload) as a reference. `Tx::open_stored` can read the reference until the transaction writes the row or ends. A value is returned by reference only for a column that the query names as a plain select item and nowhere else, in a query that reads one table and has no `DISTINCT`, grouping or compound. A column the query does more with, and every column of any other query, is loaded whole, as without `by_reference`. `EXPLAIN` marks such a column `by reference`.
 - **`Tx::set_most_loaded`** makes a statement that would load a longer value fail with `tables::Error::ValueTooLong`, before it reads a byte of that value.
 

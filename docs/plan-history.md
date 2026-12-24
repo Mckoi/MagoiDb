@@ -19,6 +19,15 @@ and where `docs/remaining_work.md` lists what is left. Follow "Writing comments 
 The entries below were moved here from `AGENTS.md` on 23 December 2026, word for word. They were written before those
 rules, so do not copy their style. "The last built" and "before it" in them refer to the order on that date.
 
+## `reclaim-space-plan.md`
+
+Built on 23 and 24 December 2026, in eight steps. The *sweeper*, a background thread, finds which blocks the kept versions
+use, and block files are written again without the rest. Before it nothing was ever deleted, and with eight
+writers nearly half of the disk held data that no version used. Every version is still kept by default, which is the
+user's decision. An administrator can set a time for each partition, after which its old versions are dropped, and have
+some of them kept for longer as snapshots. The user accepted the gates of steps 2, 5, 6 and 7 as built.
+What it leaves is in `docs/remaining_work.md`, section 5, "Storage, space and the tree".
+
 ## `chunked-rows-plan.md`
 
 The last built is `docs/chunked-rows-plan.md`, written on 22 December 2026 against `71bd643` and built by 23 December (a table's rows kept in records of about a leaf each, keyed by row id, in place of one record searched by halving, so that a row is found in one walk of the tree; the tree given a cursor that goes on into the next record and a walk of the records two versions hold differently), its seven steps but step 6, its eleven assumptions confirmed by the user, the last with a change. Step 1's gate, a prototype measured on the laptop server, met every bar (at 1,000,000 rows a row by id 3.6 times as fast, a fresh scan and the scans after change within theirs). Its step 5 gate set a row by id at 10 up to 300,000 rows (`WALK_FACTOR`, `BY_LENGTH`, from 64), 25 at 1,000,000 and 30 at 3,000,000, a probe (`PROBE`) at 9 to 300, and `MET_SHARE` at a half, and its step 6 gate left `repack`, a call that would join a table's short chunks, unbuilt (the user's decisions, 23 December 2026). What it leaves (its section 10, `repack` and the planner's numbers not measured again) is entered in `docs/remaining_work.md`, section 5, "The table model", and section 8, "What the chunked rows leave".

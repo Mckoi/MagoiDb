@@ -10,9 +10,9 @@ import { test } from 'node:test';
 
 import * as m from '../../src/protocol/messages.js';
 import { setNumbers } from '../../src/protocol/frames.js';
-import type { Answer } from '../../src/protocol/messages.js';
+import type { Answer, Retention } from '../../src/protocol/messages.js';
 import { encodeAnswer } from '../support/server-codec.js';
-import type { ServerMessage } from '../support/server-codec.js';
+import type { ServerMessage, WrittenRetention } from '../support/server-codec.js';
 import { VECTORS } from '../support/paths.js';
 
 /** The vectors of a file: what each says, and its bytes. */
@@ -38,6 +38,35 @@ function numbered(frame: Buffer, request: number, transaction: number): Buffer {
 }
 
 const upload7 = (value: object) => ((value as { upload?: number }).upload === 7 ? 7 : undefined);
+
+const DAYS_90 = 90 * 24 * 3600 * 1000;
+const FOREVER = 0xffff_ffff_ffff_ffffn;
+
+/** What 90 days leave of `shop`, as it is read and as a server writes it. */
+const DAILY = { every: DAYS_90 / 90, keep: 2 * DAYS_90, atLeast: 10 };
+const KEPT_90: Retention = { versions: DAYS_90, atLeast: 5, snapshots: DAILY };
+const KEPT_90_WRITTEN: WrittenRetention = [
+  BigInt(DAYS_90),
+  5n,
+  [BigInt(DAILY.every), BigInt(DAILY.keep), 10n],
+];
+const ALL: Retention = { versions: 'forever', atLeast: 100, snapshots: null };
+const ALL_WRITTEN: WrittenRetention = [FOREVER, 100n, null];
+const SNAPSHOTS = { count: 60, since: new Date(1_680_000_000_000) };
+const SNAPSHOTS_WRITTEN = [60n, 7n, 1_680_000_000_000n];
+const SHOP = {
+  name: 'shop',
+  ...KEPT_90,
+  since: new Date(1_690_000_000_000),
+  kept: 90,
+  dropped: 60,
+  keptSnapshots: SNAPSHOTS,
+};
+const SHOP_WRITTEN: [string, WrittenRetention, bigint[]] = [
+  'shop',
+  KEPT_90_WRITTEN,
+  [120n, 1_690_000_000_000n, 90n, 60n, ...SNAPSHOTS_WRITTEN],
+];
 
 const CLIENT: Record<string, () => Buffer> = {
   'Hello: version 1, client "test"; request 1, transaction 0': () => numbered(m.hello('test'), 1, 0),
@@ -91,6 +120,12 @@ const CLIENT: Record<string, () => Buffer> = {
   'DropProfile: "bob"; request 20, transaction 0': () => numbered(m.dropProfile('bob'), 20, 0),
   'ListProfiles; request 21, transaction 0': () => numbered(m.listProfiles(), 21, 0),
   'Stop; request 22, transaction 0': () => numbered(m.stop(), 22, 0),
+  'GetSpace; request 23, transaction 0': () => numbered(m.getSpace(), 23, 0),
+  'Retention: of "shop", 90 days, 5 versions at least, daily snapshots, applied; request 24, transaction 0': () =>
+    numbered(m.retention({ database: 'shop', ...KEPT_90 }, true), 24, 0),
+  'Retention: of every database, for ever, no snapshots, the number as it is, not applied; request 25, transaction 0': () =>
+    numbered(m.retention({ versions: 'forever', snapshots: null }, false), 25, 0),
+  'Retention: of every database, all as it is; request 26, transaction 0': () => numbered(m.retention({}, false), 26, 0),
 };
 
 interface ServerVector {
@@ -241,6 +276,82 @@ const SERVER: Record<string, ServerVector> = {
       ],
     },
   },
+  'Space: a group held up and one stopped, the databases shop and old; request 23, transaction 0': {
+    request: 23,
+    transaction: 0,
+    read: {
+      kind: 'Space',
+      space: {
+        groups: [
+          {
+            group: 1,
+            live: 1000,
+            old: 200,
+            unfinished: 30,
+            dead: 4,
+            givenBack: 5 * 2 ** 32,
+            lookedAt: new Date(1_700_000_000_000),
+            heldBy: 'block 9 cannot be cleared',
+            stopped: null,
+          },
+          {
+            group: 2,
+            live: 1000,
+            old: 200,
+            unfinished: 30,
+            dead: 4,
+            givenBack: 5 * 2 ** 32,
+            lookedAt: null,
+            heldBy: null,
+            stopped: 'a block is missing',
+          },
+        ],
+        databases: [
+          {
+            name: 'shop',
+            group: 1,
+            live: 1000,
+            retention: KEPT_90,
+            versions: 90,
+            since: new Date(1_690_000_000_000),
+            keptSnapshots: SNAPSHOTS,
+          },
+          {
+            name: 'old',
+            group: 2,
+            live: 1000,
+            retention: ALL,
+            versions: 90,
+            since: null,
+            keptSnapshots: { count: 0, since: null },
+          },
+        ],
+      },
+    },
+    written: {
+      kind: 'Space',
+      groups: [
+        [1, [40n, 1000n, 200n, 30n, 4n, 5n << 32n], 1_700_000_000_000n, 'block 9 cannot be cleared', null],
+        [2, [40n, 1000n, 200n, 30n, 4n, 5n << 32n], null, null, 'a block is missing'],
+      ],
+      partitions: [
+        ['shop', 1, [300n, 299n, 1000n], KEPT_90_WRITTEN, [120n, 1_690_000_000_000n, 90n, ...SNAPSHOTS_WRITTEN]],
+        ['old', 2, [300n, 299n, 1000n], ALL_WRITTEN, [0n, 0n, 90n, 0n, 0n, 0n]],
+      ],
+    },
+  },
+  'Retentions: shop, 90 versions left and 60 gone; request 24, transaction 0': {
+    request: 24,
+    transaction: 0,
+    read: { kind: 'Retentions', report: { databases: [SHOP], later: null } },
+    written: { kind: 'Retentions', partitions: [SHOP_WRITTEN], later: null },
+  },
+  'Retentions: shop, and every version of databases made later; request 25, transaction 0': {
+    request: 25,
+    transaction: 0,
+    read: { kind: 'Retentions', report: { databases: [SHOP], later: ALL } },
+    written: { kind: 'Retentions', partitions: [SHOP_WRITTEN], later: ALL_WRITTEN },
+  },
   'Error: NoColumn, its span bytes 7 to 8; request 5, transaction 1': {
     request: 5,
     transaction: 1,
@@ -275,6 +386,24 @@ const SERVER: Record<string, ServerVector> = {
       kind: 'Error',
       failure: { code: 400, ended: true, retry: true, text: 'another commit came first', details: [['table', 'stock']] },
     },
+  },
+  'Error: UploadExpired; request 9, transaction 3': {
+    request: 9,
+    transaction: 3,
+    read: {
+      kind: 'Error',
+      failure: { code: 340, ended: false, retry: false, text: 'the upload is too old', span: null, details: [] },
+    },
+    written: { kind: 'Error', failure: { code: 340, text: 'the upload is too old' } },
+  },
+  'Error: Expired, ended, retry; request 10, transaction 3': {
+    request: 10,
+    transaction: 3,
+    read: {
+      kind: 'Error',
+      failure: { code: 406, ended: true, retry: true, text: 'the data is too old', span: null, details: [] },
+    },
+    written: { kind: 'Error', failure: { code: 406, ended: true, retry: true, text: 'the data is too old' } },
   },
   'Ended: Idle; request 0, transaction 1': {
     request: 0,

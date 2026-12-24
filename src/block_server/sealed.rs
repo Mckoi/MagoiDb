@@ -35,7 +35,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::wire::chunk::{self, Codec};
-use crate::wire::crc32c;
+use crate::wire::runs::ids_of;
+use crate::wire::{Run, crc32c};
 
 const MAGIC: [u8; 4] = *b"DBSB";
 /// The version written, and the only one read.
@@ -163,6 +164,56 @@ pub(crate) fn scrub(path: &Path, block_id: u64, length: u64, checksum: u32) -> i
         bytes.len() as u64 == length
             && parse(&bytes, block_id).is_ok_and(|(_, c, _)| c == checksum),
     )
+}
+
+/// What [`rewrite`] did.
+#[derive(Debug)]
+pub(crate) enum Rewrite {
+    Written(Written),
+    /// The file does not hold these ids, which were to be kept. Nothing was written.
+    Missing(Vec<u64>),
+    /// The file is damaged, or is another version. Nothing was written.
+    Damaged,
+}
+
+/// Writes a new sealed file at `tmp`, as [`write`] does, that holds only the allocations in
+/// `keep`. They come from the sealed file at `path`, which must be the version `length` and
+/// `checksum` name. Every kept allocation is found before anything is written.
+pub(crate) fn rewrite(
+    path: &Path,
+    tmp: &Path,
+    block_id: u64,
+    (length, checksum): (u64, u32),
+    keep: &[Run],
+    chunk_size: usize,
+    sync: bool,
+) -> io::Result<Rewrite> {
+    let bytes = std::fs::read(path)?;
+    let (codec, rows) = match parse(&bytes, block_id) {
+        Ok((codec, c, rows)) if (bytes.len() as u64, c) == (length, checksum) => (codec, rows),
+        _ => return Ok(Rewrite::Damaged),
+    };
+    let mut wanted = ids_of(keep).peekable();
+    let mut missing = Vec::new();
+    let mut kept = Vec::new();
+    for row in rows {
+        let start = row.offset as usize;
+        let stored = &bytes[start..start + row.stored as usize];
+        for (id, data) in unpack(codec, row.raw, row.checksum, stored)? {
+            // Both lists are in order of id.
+            while let Some(absent) = wanted.next_if(|&w| w < id) {
+                missing.push(absent);
+            }
+            if wanted.next_if_eq(&id).is_some() {
+                kept.push((id, data));
+            }
+        }
+    }
+    missing.extend(wanted);
+    if !missing.is_empty() {
+        return Ok(Rewrite::Missing(missing));
+    }
+    write(tmp, block_id, &kept, chunk_size, sync).map(Rewrite::Written)
 }
 
 /// A sealed block file: its chunk table in memory, its chunks read when needed.

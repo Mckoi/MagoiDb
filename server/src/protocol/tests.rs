@@ -2,13 +2,34 @@
 
 use std::fmt::{Debug, Write as _};
 use std::path::PathBuf;
+use std::time::Duration;
 
+use magoidb::engine::{
+    GroupSpace, Keep, PartitionRetention, PartitionSpace, Picked, Retention, RetentionChange,
+    RetentionReport, SnapshotSpan, Snapshots, Space, Time,
+};
 use magoidb::model::tables::Type;
 
 use super::codec::RowsFrame;
 use super::{
     Answer, Code, Column, Execute, Failure, Frame, Frames, MAX_EARLY_FRAME, MAX_FRAME, MAX_PARTS,
     Malformed, Part, ProfileInfo, Request, VERSION, Value, Welcome,
+};
+
+const DAYS_90: Keep = Keep::For(Duration::from_secs(90 * 24 * 3600));
+
+/// A snapshot a day, for 180 days, 10 at least.
+const DAILY: Snapshots = Snapshots {
+    every: Duration::from_secs(24 * 3600),
+    keep: Keep::For(Duration::from_secs(180 * 24 * 3600)),
+    at_least: 10,
+};
+
+/// 60 snapshots, the oldest of them the version 7.
+const SPAN: SnapshotSpan = SnapshotSpan {
+    count: 60,
+    oldest: 7,
+    since: Time(1_680_000_000_000),
 };
 
 /// Each message with what a vector says of it, its request and its transaction.
@@ -178,7 +199,126 @@ fn requests() -> Sent<Request> {
         ),
         ("ListProfiles", 21, 0, Request::ListProfiles),
         ("Stop", 22, 0, Request::Stop),
+        ("GetSpace", 23, 0, Request::GetSpace),
+        (
+            "Retention: of \"shop\", 90 days, 5 versions at least, daily snapshots, applied",
+            24,
+            0,
+            Request::Retention {
+                database: Some("shop".into()),
+                change: RetentionChange {
+                    versions: Some(DAYS_90),
+                    at_least: Some(5),
+                    snapshots: Some(Some(DAILY)),
+                },
+                apply: true,
+            },
+        ),
+        (
+            "Retention: of every database, for ever, no snapshots, the number as it is, not applied",
+            25,
+            0,
+            Request::Retention {
+                database: None,
+                change: RetentionChange {
+                    versions: Some(Keep::Forever),
+                    at_least: None,
+                    snapshots: Some(None),
+                },
+                apply: false,
+            },
+        ),
+        (
+            "Retention: of every database, all as it is",
+            26,
+            0,
+            Request::Retention {
+                database: None,
+                change: RetentionChange::default(),
+                apply: false,
+            },
+        ),
     ]
+}
+
+/// The space of a group whose clean-up goes on and of one that a fault has stopped, and the
+/// databases `shop` and `old` in them.
+fn space() -> Space {
+    let group = GroupSpace {
+        group: 1,
+        line: 40,
+        live: 1000,
+        old: 200,
+        unfinished: 30,
+        dead: 4,
+        given_back: 5 << 32,
+        looked_at: Some(Time(1_700_000_000_000)),
+        held_by: Some("block 9 cannot be cleared".into()),
+        stopped: None,
+    };
+    let shop = PartitionSpace {
+        name: "shop".into(),
+        group: 1,
+        head: 300,
+        marked: 299,
+        live: 1000,
+        retention: Retention {
+            versions: DAYS_90,
+            at_least: 5,
+            snapshots: Some(DAILY),
+        },
+        kept_from: 120,
+        since: Time(1_690_000_000_000),
+        versions: 90,
+        snapshots: SPAN,
+    };
+    Space {
+        partitions: vec![
+            shop.clone(),
+            PartitionSpace {
+                name: "old".into(),
+                group: 2,
+                retention: Retention::default(),
+                kept_from: 0,
+                since: Time(0),
+                snapshots: SnapshotSpan::default(),
+                ..shop
+            },
+        ],
+        groups: vec![
+            group.clone(),
+            GroupSpace {
+                group: 2,
+                looked_at: None,
+                held_by: None,
+                stopped: Some("a block is missing".into()),
+                ..group
+            },
+        ],
+    }
+}
+
+/// What 90 days leave of `shop`, and, if `later`, of databases made later.
+fn retentions(later: bool) -> RetentionReport {
+    let retention = Retention {
+        versions: DAYS_90,
+        at_least: 5,
+        snapshots: Some(DAILY),
+    };
+    RetentionReport {
+        partitions: vec![PartitionRetention {
+            name: "shop".into(),
+            retention,
+            picked: Picked {
+                cut: 120,
+                since: Time(1_690_000_000_000),
+                left: 90,
+                gone: 60,
+                snapshots: SPAN,
+            },
+        }],
+        later: later.then_some(Retention::default()),
+    }
 }
 
 fn answers() -> Sent<Answer> {
@@ -188,6 +328,9 @@ fn answers() -> Sent<Answer> {
         .with("table", "stock")
         .ended()
         .retry();
+    let expired = Failure::new(Code::Expired, "the data is too old");
+    let expired = expired.ended().retry();
+    let upload_expired = Failure::new(Code::UploadExpired, "the upload is too old");
     let columns = [
         None,
         Some(Type::Integer),
@@ -269,6 +412,24 @@ fn answers() -> Sent<Answer> {
             ]),
         ),
         (
+            "Space: a group held up and one stopped, the databases shop and old",
+            23,
+            0,
+            Answer::Space(space()),
+        ),
+        (
+            "Retentions: shop, 90 versions left and 60 gone",
+            24,
+            0,
+            Answer::Retentions(retentions(false)),
+        ),
+        (
+            "Retentions: shop, and every version of databases made later",
+            25,
+            0,
+            Answer::Retentions(retentions(true)),
+        ),
+        (
             "Error: NoColumn, its span bytes 7 to 8",
             5,
             1,
@@ -279,6 +440,13 @@ fn answers() -> Sent<Answer> {
             11,
             1,
             Answer::Error(conflict),
+        ),
+        ("Error: UploadExpired", 9, 3, Answer::Error(upload_expired)),
+        (
+            "Error: Expired, ended, retry",
+            10,
+            3,
+            Answer::Error(expired),
         ),
         (
             "Ended: Idle",

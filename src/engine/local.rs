@@ -21,7 +21,7 @@ use crate::block_store::ClusterBlockStore;
 use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
 use crate::partition::{PartitionServer, PartitionServerConfig, Registry};
-use crate::reclaim::{RECLAIM_DIR, ReclaimConfig, Space, Sweeper};
+use crate::reclaim::{RECLAIM_DIR, ReclaimConfig, Sweeper};
 use crate::service::{RunSettings, Service, names};
 use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, decode_frame, encode_frame};
@@ -55,8 +55,10 @@ pub struct LocalConfig {
     /// The clients' settings.
     pub settings: Settings,
     /// The settings of the sweeper, which finds out what space is still in use. Its
-    /// `unfinished_for` and `sweep_every` take the place of the lookup service's
-    /// `unfinished_for` and `line_every`.
+    /// `unfinished_for`, `sweep_every`, `rewrite_rate` and `retention` take the place of the
+    /// lookup service's `unfinished_for`, `line_every`, `rewrite_rate` and `retention`. The
+    /// lookup service's `shortest_window` becomes `unfinished_for`, or `max_base_age` if that
+    /// is longer.
     pub reclaim: ReclaimConfig,
     /// How long [`Engine::local`] waits for every server to register.
     pub start_timeout: Duration,
@@ -214,8 +216,20 @@ impl Connector for LocalConnector {
         NodeId::LOOKUP
     }
 
+    fn sweeper(&self) -> Option<NodeId> {
+        self.sweeper.as_ref().and_then(Sweeper::address)
+    }
+
     fn release(&self, id: NodeId) {
         self.network.close(id);
+    }
+}
+
+impl Engine<LocalConnector> {
+    /// Sets the system's clock forward, as if `by` had passed ([`LocalNetwork::advance`]).
+    #[doc(hidden)]
+    pub fn advance_clock(&self, by: Duration) {
+        self.inner.connector.network.advance(by);
     }
 }
 
@@ -309,6 +323,9 @@ impl Engine<LocalConnector> {
         let lookup = LookupConfig {
             unfinished_for: reclaim.enabled.then_some(reclaim.unfinished_for),
             line_every: reclaim.sweep_every,
+            rewrite_rate: reclaim.rewrite_rate,
+            retention: reclaim.retention,
+            shortest_window: (reclaim.unfinished_for).max(config.partition_server.max_base_age),
             ..config.lookup.clone()
         };
         let lookup = LookupService::open(dir.join(shape::LOOKUP_DIR), lookup)?;
@@ -363,33 +380,6 @@ impl Engine<LocalConnector> {
             config.start_timeout,
         )?;
         Ok(engine)
-    }
-
-    /// What the stored bytes are used for, as the sweeper last found it. Until its first
-    /// look, a minute after the start, it knows nothing.
-    pub fn space(&self) -> Result<Space, Error> {
-        self.ask_space(false).map_err(Error::Io)
-    }
-
-    /// Has the sweeper look at everything now, and returns what the stored bytes are used
-    /// for. It reads every version it has not seen yet, and the branches of the newest one
-    /// of each partition that has changed.
-    pub fn space_now(&self) -> Result<Space, Error> {
-        self.ask_space(true).map_err(Error::Io)
-    }
-
-    fn ask_space(&self, fresh: bool) -> io::Result<Space> {
-        let connector = &self.inner.connector;
-        let Some(sweeper) = &connector.sweeper else {
-            let why = "the system runs without a sweeper";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, why));
-        };
-        let endpoint = connector.endpoint();
-        let id = endpoint.id();
-        let result = sweeper.space(&endpoint, fresh);
-        drop(endpoint);
-        connector.release(id);
-        result
     }
 }
 

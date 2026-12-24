@@ -1,6 +1,6 @@
 //! The errors of the layers below as a client is given them.
 
-use magoidb::engine::{self, BTreeError, Connector, PartitionError, StopReason};
+use magoidb::engine::{self, BTreeError, CommitRejection, Connector, PartitionError, StopReason};
 use magoidb::model::tables::{self, Db, Rejection, Type, worth_another_attempt};
 use magoidb::sql::{self, NameError, ParameterError, Span};
 
@@ -99,16 +99,30 @@ fn type_name(ty: Option<Type>) -> &'static str {
 pub(crate) fn below(err: &engine::Error) -> Failure {
     match (tables::Error::of(err), err) {
         (Some(err), _) => of_tables(err),
+        (None, engine::Error::Partition(PartitionError::Reclaimed)) => reclaimed(),
+        (None, engine::Error::Partition(PartitionError::WindowTooShort(_))) => {
+            Failure::new(Code::WindowTooShort, err.to_string())
+        }
+        (None, engine::Error::Partition(PartitionError::SnapshotsTooClose(_))) => {
+            Failure::new(Code::SnapshotsTooClose, err.to_string())
+        }
         // A block, or the partition, could not be reached.
         (None, engine::Error::Tree(BTreeError::Store(_)) | engine::Error::Partition(_)) => {
             unavailable(err)
         }
+        (None, engine::Error::UploadExpired) => Failure::new(Code::UploadExpired, err.to_string()),
         _ => internal(err),
     }
 }
 
 pub(crate) fn internal(err: &dyn std::fmt::Display) -> Failure {
     Failure::new(Code::Internal, err.to_string())
+}
+
+/// The transaction is so old that what it reads is gone. A new one begins on a newer version.
+fn reclaimed() -> Failure {
+    let text = "the transaction reads a version of the database that is not kept any more";
+    Failure::new(Code::Reclaimed, text).retry()
 }
 
 fn unavailable(err: &engine::Error) -> Failure {
@@ -156,6 +170,14 @@ pub(crate) fn database(err: &engine::Error, name: &str) -> Failure {
             let text = format!("{name:?} is taken by something that is no database");
             Failure::new(Code::DatabaseExists, text).with("name", name)
         }
+        _ => below(err),
+    }
+}
+
+/// Why the sweeper gave no answer. It gives none while it is stopping.
+pub(crate) fn sweeper(err: &engine::Error) -> Failure {
+    match err {
+        engine::Error::Io(_) => Failure::new(Code::Unavailable, err.to_string()),
         _ => below(err),
     }
 }
@@ -208,6 +230,13 @@ pub(crate) fn commit(err: &engine::Error, named: &Named) -> Failure {
         failure
     };
     let failure = match err {
+        engine::Error::Rejected {
+            reason: CommitRejection::Expired,
+            ..
+        } => {
+            let text = "the transaction, or an upload it stored, wrote its data too long ago";
+            Failure::new(Code::Expired, text).retry()
+        }
         engine::Error::Rejected { reason, .. } => match Rejection::of(err) {
             Some(Rejection::Constraint { .. }) => name(Failure::new(
                 Code::UniqueViolation,
@@ -223,6 +252,7 @@ pub(crate) fn commit(err: &engine::Error, named: &Named) -> Failure {
             let text = "the commit may have been made: `Resume` asks again";
             Failure::new(Code::InDoubt, text)
         }
+        engine::Error::Partition(PartitionError::Reclaimed) => reclaimed(),
         engine::Error::Partition(_) => unavailable(err),
         _ => Failure::new(Code::CommitFailed, err.to_string()),
     };

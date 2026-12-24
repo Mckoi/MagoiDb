@@ -7,6 +7,10 @@
 //! so that appends from the same base are merged one after the other. After every
 //! round the log and the head are checked against what the clients were told.
 //!
+//! The partition's line moves all the time, a fraction of a second behind the clients, so
+//! that it passes blocks of transactions and commits still on their way. Every entry must
+//! be of a commit that wrote nothing below the line held by the entry before it.
+//!
 //! The test's own waits, for the partition to open, for its head and for the clients
 //! to end a round, are each bounded by [`PATIENCE`] of simulated time: the faults all
 //! heal, so a wait that long means the partition is stuck, and the test fails saying
@@ -16,17 +20,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::support::{cluster_setup, create, locate, rk};
+use super::support::{create, locate, rk};
 use crate::block_store::{BlockKey, BlockStoreError, ClusterBlockStore};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
 use crate::engine::Shape;
+use crate::lookup::LookupConfig;
 use crate::model::{self, named};
 use crate::partition::{
     CommitError, CommitRejection, Head, PartitionClient, PartitionError, read_log, tree_config,
 };
 use crate::test_support::{
-    Rng, SimCluster, partition_server_id, sim_client_config, sim_partition_client_config,
-    single_lookup_config, tiny_server_config,
+    Rng, SimCluster, partition_server_id, sim_client_config, sim_lookup_config,
+    sim_partition_client_config, single_lookup_config, tiny_server_config,
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{SimConfig, SimEndpoint};
@@ -72,15 +77,17 @@ struct History {
     changes: BTreeMap<u64, Changes>,
     /// The index of the entry each commit sent was built on, by commit id.
     bases: BTreeMap<u64, u64>,
+    /// The oldest block each commit sent wrote to, by commit id.
+    oldest: BTreeMap<u64, Option<u64>>,
     /// Commits answered `Committed`, with their index.
     committed: Vec<(u64, u64)>,
     rejected: BTreeSet<u64>,
     in_doubt: BTreeSet<u64>,
     /// How many transactions ended each way: committed, rejected, in doubt, not sent;
     /// of the committed, how many were merged; of the rejected, how many were
-    /// superseded; and how many appends landed after bytes another commit appended
-    /// since their base.
-    counts: [u64; 7],
+    /// superseded; how many appends landed after bytes another commit appended
+    /// since their base; and, of the rejected, how many were from below the line.
+    counts: [u64; 8],
 }
 
 /// A client's partition client and tree.
@@ -209,6 +216,7 @@ impl Client {
             let mut h = history.lock().unwrap();
             h.changes.insert(id, changes);
             h.bases.insert(id, head.index);
+            h.oldest.insert(id, self.tree.store().written().oldest);
         }
         let result = self
             .partitions
@@ -236,6 +244,7 @@ impl Client {
                 h.in_doubt.remove(&id);
                 h.counts[1] += 1;
                 h.counts[5] += u64::from(reason == CommitRejection::Superseded);
+                h.counts[7] += u64::from(reason == CommitRejection::Expired);
             }
             Err(CommitError::InDoubt(pending)) => {
                 h.in_doubt.insert(id);
@@ -311,7 +320,19 @@ fn check(
     let mut seen = BTreeSet::new();
     // The last seq of each client in the log so far.
     let mut last_seq: BTreeMap<u64, u64> = BTreeMap::new();
-    for entry in committed.iter().filter(|e| !e.is_no_op()) {
+    let mut line = 0;
+    for entry in committed {
+        assert!(entry.line >= line, "entry {}: {context}", entry.index);
+        let before = std::mem::replace(&mut line, entry.line);
+        if entry.is_no_op() {
+            continue;
+        }
+        // A block below the line may be deleted before this entry is looked at.
+        assert!(
+            h.oldest[&entry.commit_id].is_none_or(|block| block >= before),
+            "entry {} wrote below the line {before}: {context}",
+            entry.index
+        );
         assert!(
             seen.insert(entry.commit_id),
             "{:x} twice: {context}",
@@ -459,14 +480,14 @@ fn hosted_client(
 
 #[test]
 fn the_model_with_faults() {
-    let mut totals = [0u64; 7];
+    let mut totals = [0u64; 8];
     for seed in 0..3u64 {
         run_model(seed, false, &mut totals);
     }
-    // Merges, conflicts, commits in doubt, superseded commits and appends grafted
-    // after other appends all happened.
+    // Merges, conflicts, commits in doubt, superseded commits, appends grafted after
+    // other appends and commits from below the line all happened.
     assert!(
-        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0 && totals[6] > 0,
+        [1, 2, 4, 5, 6, 7].iter().all(|&i| totals[i] > 0),
         "{totals:?}"
     );
 }
@@ -480,7 +501,7 @@ fn the_model_with_faults() {
 /// says.
 #[test]
 fn the_model_in_the_single_shape() {
-    let mut totals = [0u64; 7];
+    let mut totals = [0u64; 8];
     let mut crashes = 0;
     for seed in 0..3u64 {
         crashes += run_model(seed, true, &mut totals);
@@ -493,10 +514,20 @@ fn the_model_in_the_single_shape() {
     );
 }
 
+/// `config` with lines so close behind that they pass work still on its way.
+fn with_lines(config: LookupConfig) -> LookupConfig {
+    LookupConfig {
+        max_open_age: Duration::from_millis(100),
+        unfinished_for: Some(Duration::from_millis(50)),
+        line_every: Duration::from_millis(50),
+        ..config
+    }
+}
+
 /// One seed of the model test, in the single shape or with four block servers and
 /// three partition servers. Adds its counts to `totals` and returns how many times a
 /// service crashed.
-fn run_model(seed: u64, single: bool, totals: &mut [u64; 7]) -> u64 {
+fn run_model(seed: u64, single: bool, totals: &mut [u64; 8]) -> u64 {
     {
         let crash_one_in = if single {
             crate::test_support::SINGLE_CRASH_ONE_IN
@@ -515,12 +546,14 @@ fn run_model(seed: u64, single: bool, totals: &mut [u64; 7]) -> u64 {
                 sim,
                 Shape::single(),
                 tiny_server_config(),
-                single_lookup_config(),
+                with_lines(single_lookup_config()),
             )
         } else {
-            let c = cluster_setup(&format!("partition_model_{seed}"), sim, 3, |c| {
-                c.servers.push(NodeId(4))
-            });
+            let name = format!("partition_model_{seed}");
+            let lookup = with_lines(sim_lookup_config());
+            let mut c = SimCluster::new(&name, sim, 3, tiny_server_config(), lookup);
+            c.servers.push(NodeId(4));
+            c.add_partition_servers(3);
             c.start_server(3);
             c.network.run_for(Duration::from_secs(1));
             c
@@ -634,7 +667,7 @@ fn run_model(seed: u64, single: bool, totals: &mut [u64; 7]) -> u64 {
         assert!(single || faults > 0, "seed {seed}");
         let stats = c.network.stats();
         eprintln!(
-            "seed {seed}{}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded, appends landed later: {:?}; {} entries; {stats:?}",
+            "seed {seed}{}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded, appends landed later, expired: {:?}; {} entries; {stats:?}",
             if single { ", single shape" } else { "" },
             h.counts,
             checked,

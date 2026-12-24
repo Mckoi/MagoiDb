@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use super::support::{ADMIN, PASSWORD, Served, code, config, serve, system, until};
+use magoidb::engine::RetentionChange;
+
 use crate::client::{Client, Error};
 use crate::profiles;
 use crate::protocol::{Answer, Code, Execute, Part, ProfileInfo, Request, VERSION, Value};
@@ -98,6 +100,12 @@ fn administrators_requests_are_refused_to_others() {
         },
         Request::DropProfile { name: ADMIN.into() },
         Request::ListProfiles,
+        Request::GetSpace,
+        Request::Retention {
+            database: None,
+            change: RetentionChange::default(),
+            apply: false,
+        },
         Request::Stop,
     ];
     for request in requests {

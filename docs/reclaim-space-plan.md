@@ -1,6 +1,6 @@
 # Reclaiming space: implementation plan
 
-Nothing the block servers store is ever deleted. This plan deletes what no kept version of a partition uses and no
+Before this plan, nothing the block servers stored was ever deleted. It deletes what no kept version of a partition uses and no
 unfinished work can still commit. **Every version is kept until an administrator sets a window**, of days or months. Blocks
 that no version ever used are cleared from the start.
 
@@ -16,9 +16,9 @@ that no version ever used are cleared from the start.
   written and never used by any version              kept     deleted once that time is past, whatever the window
 ```
 
-**Status:** written on 23 December 2026 against `05cafeb`. **Steps 1 and 2 are built** (23 December 2026), and step 2 waits at its gate for the user. Nothing is deleted yet. The user
-confirmed all sixteen [assumptions](#assumptions) the same day, after two reviews whose points are folded in
-([Implementation notes](#implementation-notes)). Decided by the user: **every version is kept by default**,
+**Status:** written on 23 December 2026 against `05cafeb`. **All eight steps are built** (24 December 2026).
+The user accepted the gates of steps 2, 5, 6 and 7 as built. The user confirmed all sixteen [assumptions](#assumptions) on
+23 December 2026, after two reviews whose points are folded in ([Implementation notes](#implementation-notes)). Decided by the user: **every version is kept by default**,
 and an administrator sets a window later, at which point old versions are cleaned up; blocks no version ever used are
 cleared by default; how long old
 versions are kept is a setting, from short to months; a minimum number of them is kept however old they are, so that a
@@ -177,7 +177,7 @@ pub struct Retention {
     pub versions: Keep,               // Keep::For(Duration) or Keep::Forever
     /// And never fewer than this many of the newest versions, however old.
     pub at_least: u64,
-    /// Past that, one version for each `every`, for `keep`.
+    /// Past that, the version at each multiple of `every`, in UTC, for `keep`.
     /// And never fewer than its own `at_least`.
     pub snapshots: Option<Snapshots>, // Snapshots { every: Duration, keep: Keep, at_least: u64 }
 }
@@ -285,7 +285,7 @@ once more, which the line would let through.
 **On disk**, in `reclaim/` in the system's directory, each marker's files apart: for its partition, a file of links for each *period*, the versions
 between two lines, sorted by block id. A cut falls between periods. When it moves, one walk of the version there makes a
 new base file, and the older periods' files go. Where no window is set they are never dropped, so periods more than a week old
-are joined into one for each day. A cut then falls between days there, on the side that keeps more. **A snapshot is held as its links against the snapshot before it**, since a
+are joined into one for each day. A cut then falls between days there, on the side that keeps more. **A snapshot is held as what it uses and the next newer kept version does not**, since a
 whole list for each would take some 4 GB for a terabyte. The rule above holds along any chain of kept versions. Links take some 100 to 200 bytes a
 commit, under 1% of what the commit writes: at 10 commits a second for 90 days, up to 15 GB beside 2.2 TB. A period's
 links are written out in sorted pieces past 64 MiB, so memory is bounded. A marker answers in order of block id, a piece at
@@ -645,7 +645,382 @@ turn, three copies of everything, syncing on. The bar was: it keeps up, and comm
 - **Not measured:** a tree much larger than the marker's 16 MiB cache of blocks, where the branches of the older version
   have to be read from the block servers again.
 
+**The user accepted the gate as built** (23 December 2026).
+
 **Deliberate breaks** of step 2, each caught: a block counted as closed at the start of its seal; the line's entry answered
 before it is committed; the line not read back from the journal; a group added up though a partition lacks its line. The last
 one passed all tests at first, and has a test of its own since. A walk that takes blocks of one size for the same is
 caught too.
+
+### Step 3: the line (23 December 2026)
+
+**Built:** `CommitRejection::Expired`, `Error::UploadExpired`, the worker's oldest block in its verdict, the line in `Head`, and
+the two errors in the SQL server, its protocol, its vectors and the JavaScript library.
+
+**What the build settled:**
+
+| Question | Answer |
+| --- | --- |
+| Which line a commit is checked against | The one of the last committed entry. An entry not committed yet would refuse a commit before `Head` gives that line, and a commit loop could use up its attempts on an expired upload |
+| When it is checked again | Just before the job is sent to the worker. The line cannot move while a commit is evaluated |
+| A merged tree whose blocks are below the line | `Unavailable`, and not `Expired`: the client's blocks are safe, and the same commit sent again is merged into new ones |
+| How a client learns the line | `Message::Head` carries it. `PartitionClient::head_and_line` returns it beside the `Head`, which stays an index and a root |
+| When `tables` finds an expired upload | Before the write's first edit, with `Tx::check_upload`. The transaction stays usable, as after any other refused statement |
+| The server's codes | `Expired` is 406, with **retry**. `UploadExpired` is 340, without. A library that runs a transaction again by that flag needed no change to its loop |
+
+**Tests.** The races of section 8 are driven by hand in `partition_tests/by_hand.rs`. The partition's model test with faults has a
+line 50 ms behind its clients. About half its rejected commits are `Expired`, and every entry is checked to be of a commit that wrote nothing
+below the line before it. `engine/tests/expiry.rs` has a transaction that wrote early, a commit resumed late and an upload that expires.
+The server's test runs the last one over a socket.
+
+**Deliberate breaks** of step 3, each caught: the check on arrival left out; the check before the job left out; the check made before the
+search of the log; the line taken from the primary's memory alone; an upload's oldest block left out; the oldest block taken from the last
+flush alone; the worker's oldest block ignored; an expired upload found only after the row's first edit; `adopt` that keeps no error for
+the commit. The first of them passed all tests until a test sent a commit while another was being evaluated.
+
+**A JavaScript test file failed once**, in the first run after a build of the server, as in step 2. This time it was
+`test/server/large`. Node named no test and printed no error for it, and it passed in the 13 runs after. The cause is not known. A second report that
+holds each file's exit code is needed to go further (`--test-reporter=tap`).
+
+### Step 4: rewriting and deleting (23 December 2026)
+
+**Built:** `Message::Rewrite`, its answer `RewriteEnded`, `Dropped`, `Record::Freed`, `lookup/rewrite.rs`, `block_server/rewrite.rs`,
+the disk worker's job, and the reshape of a system stopped during a rewrite. Nothing sends `Rewrite` but the tests.
+
+**What the build settled:**
+
+| Question | Answer |
+| --- | --- |
+| Who checks that a block may be touched | The lookup service, from its own records: sealed in the version named, of a group, below the line, and every partition of the group has reported that line as committed |
+| When a rewrite may start | While every server of the set is alive and holds the file. So it waits while a server is away. A deletion does not wait |
+| A server that answers with a file it was not asked about | Its file is not taken. The first seal of a block may be decided from incomplete lists, so not every sealed file holds all that is live. The server copies the version on record |
+| An answer that is lost | The server remembers its last rewrite, and gives the answer again |
+| How a freed id is known | Every id below the next one was once a block, so one with no block in the journal was freed. Nothing more is kept in memory |
+| How a deletion ends | A server answers `Dropped` once its files are gone. Until then it is told again every `retry_interval`, or when it registers |
+| Where the rate is kept | In the lookup service (`LookupConfig::rewrite_rate`, 16 MiB a second for now). A job that waited on a server would look like a silent server |
+| What a reshape copies if no server has the version on record | The open files if together they are complete, and otherwise the longest sound sealed file, which the target's journal then names |
+
+**Departures from section 6:** the plan has a lost new file replaced through the seal protocol. That is so, and the same path serves the
+single shape when the journal has not heard of a new file. A rewrite of a block with a server away was to be possible, and is not, because
+fewer old files would then be left to go back to.
+
+**Tests.** `cluster_tests/rewrite.rs` has section 8's list. The two model tests of the block services give up keys and
+have blocks rewritten and freed under faults and crashes, some 240 rewrites and 50 deletions. After each round every key that is left reads back from
+every server, and at the end no server has a file of a freed block.
+
+**Deliberate breaks**, 25 in all, each of which a test now catches:
+
+| Area | What was broken |
+| --- | --- |
+| What may be touched | The line not asked; the partitions not asked for it; a block of no group allowed; a rewrite started though a server lacks the file |
+| Answers | A late one adopted; the version it is about ignored; one to an earlier run of the service taken; a missing id tried on another server; the last rewrite forgotten |
+| Deletions | The files dropped before the journal says so; a freed block kept when its server registers; the request not repeated; confirmed with files left |
+| Order on a server | A freeze, a copy, a deletion or a registration that leaves a rewrite running; two rewrites at once; no pace between them |
+| Files | The old file's checksum not compared; missing ids ignored; the new name not made durable |
+| Reshape | The recorded version kept though no server has it; the shorter of two files taken; an incomplete open file preferred to a sound sealed one |
+
+Two of them got through at first, and a test was added for each: the version of an answer ignored, and two rewrites at once on a server.
+
+**Checked:** 1,936 tests of the two crates, 90 of the server and 134 of the JavaScript library pass.
+
+### Step 5: clearing unused blocks (23 December 2026)
+
+**Built:** the clearing pass (`reclaim/collector/clear.rs`), the settings `clear`, `rewrite_at` and `rewrite_rate`, the line "given back so far" of
+`admin space`, and the load tool's scenario `clearing`.
+
+**The user accepted the gate** (23 December 2026): `rewrite_at` at 25% and `rewrite_rate` at 16 MiB a second, clearing on by default, and
+a command that starts a stopped group again.
+
+**The restart of a stopped group:** `admin space DIR --restart GROUP`, or `Engine::restart_group` in a running system. The markers forget the
+group's partitions, and then the group's file is written anew, so a system that ends in between still has the group stopped. The links are
+found again from every version, and the newest versions are checked before anything is cleared. A file that lacks something in use is no
+matter of that check: the group stops again when the clearing pass gets to that file, which is left as it is. The count of what was given back goes on.
+
+**The gate's numbers** (the laptop server, three copies of everything, syncing on). Eight writers and two readers ran on a table of
+100,000 rows for 30 s. Blocks were protected for 10 s in place of 24 hours, so they were cleared at the rate at which they were written. The
+settings ran in turn. In four runs, one of each setting of the first round of measurements, the disk stood still for 5 to 9 s. They gave 53 to 62 commits a second and are left out.
+
+| | No sweeper | Only reporting | Cleared at 50% | Cleared at 25% | At 25%, 2 MiB a second |
+| --- | --- | --- | --- | --- | --- |
+| Runs | 6 | 6 | 3 | 6 | 3 |
+| Commits a second, mean | 78.6 | 74.6 | 77.7 | 76.0 | 75.6 |
+| The same, lowest and highest | 74 to 83 | 74 to 75 | 75 to 83 | 73 to 79 | 74 to 79 |
+| Median commit | 96 to 98 ms | 95 to 97 ms | 95 to 97 ms | 94 to 98 ms | 95 to 98 ms |
+| 99% of commits within | 160 to 242 ms | 239 to 270 ms | 168 to 246 ms | 230 to 271 ms | 237 to 246 ms |
+| Median read of a row | 80 to 100 µs | 88 to 106 µs | 80 to 106 µs | 80 to 98 µs | 80 to 97 µs |
+| Written to the disk for each commit | 0.27 to 0.29 MiB | 0.27 to 0.29 MiB | 0.27 to 0.29 MiB | 0.34 to 0.36 MiB | 0.35 to 0.36 MiB |
+| Unused at the end, of each copy | not known | 83 to 87 MiB | 40 to 41 MiB | 2 to 4 MiB | 2 to 4 MiB |
+| Block files at the end, three copies | 555 to 565 MiB | 528 to 556 MiB | 415 to 421 MiB | 298 to 305 MiB | 297 to 304 MiB |
+
+- **Commits:** clearing cost nothing over a sweeper that only reports. Runs with a sweeper had 1 to 5% fewer commits a second than runs without one.
+  Runs without one also differed by 11% among themselves, so the numbers do not settle how much of that is the sweeper.
+- **Slow commits:** half of the runs without a sweeper had 99% of their commits done in some 160 ms. Every run cleared at 25% took 230 ms or more.
+- **Reads:** no difference. The readers find most of what they read in the client's cache, so this says little of reads from the servers.
+- **Space:** at 25% nearly all of what no version uses came back, and the block files took 46% less. At 50% about half came back.
+- **Writing:** at 25% the disk took about a quarter more for each commit, some 1 byte written for each byte given back.
+- **The rate:** 2 MiB a second for each server was enough here, so 16 was never the limit. The writers add some 3.5 MiB a second to each copy.
+- **What the runs do not show:** the sweeper looked and added up every 2.5 s. By default it looks once a minute and adds up once an hour, so its cost
+  is overstated. A table much larger than the marker's cache was not measured.
+
+**What the build settled:**
+
+| Question | Answer |
+| --- | --- |
+| Which ids to keep | The markers are asked for each block just before its rewrite. The sums only say which blocks are worth it |
+| A marker that lost its files | Its answer names the line it has looked up to. If that is below the group's, the group waits |
+| A long clean-up | A pass takes `look_every` at the most. The markers then look at the new versions, and the next pass follows at once |
+| Blocks that cannot be cleared | They are named in the report, and go last in the next pass |
+| A block that lacks something in use | The group is stopped, as by a failed check |
+| Turning it off | `clear` is a setting that section 7 does not have. `enabled` turns the whole sweeper off, and the line with it |
+
+**An overdue transaction** is refused as `Expired` at its commit. If it first reads back changes that it wrote more than
+`unfinished_for` ago, and they are cleared, the read fails with the block store's `NotFound`, which a loop does not run again. The client guide says
+so. Step 6 has to tell a missing block of an old version from a fault, for `Reclaimed`, and can treat this case with it.
+
+**For step 6:** a question about one block opens only the files that can hold its links. Before that it opened all of the later ones, and took
+0.2 s with 2,160 files, which is 90 days of hourly periods. It now takes 0.4 ms. The daily check still opens every file of a partition at once. A system that may
+open 1,024 files cannot make it after some 40 days, and the group then waits. Joining old periods lifts that.
+
+**Tests.** `reclaim/tests/collector.rs` runs the collector against services that the test plays. `reclaim/tests/clear.rs` has random work on two groups, with
+and without faults and crashes: transactions and uploads left open, commits in doubt, merged commits, a server away. Every version is read
+whole after each round, with an empty cache. Two sweepers at once are one of the cases, the second one with files of its own and slowed down. At the end the servers are measured anew, and hold below the lines exactly what the versions use.
+
+Section 8 asks for a test for each row of section 2's table. The commit in doubt, the merged commits and the overdue transaction have one. The
+other rows are met by the random work alone.
+
+**Deliberate breaks**, 15 in all, each of which a test now catches: a partition left out of the used ids; only their first piece taken; the end
+of the range included; the oldest links left out; the files that hold a block's links passed over; a marker without its files believed; blocks above the line cleared; an answer
+dropped while the collector waits for another; the sums not lowered; refused blocks taken first again; a pass without an end; a pause after a pass cut short; a missing
+id that does not stop the group; a stopped group cleared; clearing though it is off. Two got through at first, and their tests were made stricter. A stopped group is guarded twice, so that break took out both guards.
+
+Seven more were made for the restart: a group that is not stopped restarted; the marker not told to forget, or keeping its files; the group's file
+written first; the old checks still counted; the restart not kept when the next look is held up; the count started from 0.
+
+### Step 6: the window and the cut (23 December 2026)
+
+**Built:** `Retention` and its record in the lookup service's journal, `Partition::{set_retention, retention, kept}`, `Engine::{try_retention,
+change_retention}`, the cut in the log, `PartitionError::Reclaimed`, the daily pass (`reclaim/collector/expire.rs`), the marker's base files and joined
+periods (`reclaim/marker/files.rs`), `admin retention`, the SQL server's requests `GetSpace` and `Retention` with the codes `Reclaimed` (341) and
+`WindowTooShort` (207), and the JavaScript library's `space`, `retention` and `setRetention`. Snapshots are left to step 7, so `Retention` has no field
+for them yet.
+
+**The user accepted the gate as built** (23 December 2026).
+
+**The gate's numbers** (the laptop server). The load tool's `history` made 90 days of 100 commits an hour, 216,000 versions, on a table of 100,000 rows
+and on one of a million. Then it set a window of 30 days. The system had one server of each kind and one writer, and syncing was off. The two runs went
+side by side. Their files were mostly in the system's cache, so a disk that has to be read takes longer than this.
+
+| Day | Pass, 100,000 rows | Read | `reclaim/` | Pass, 1,000,000 rows | Read | `reclaim/` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 30 | 123 ms | 18.0 MiB | 14.5 MiB in 213 files | 164 ms | 23.5 MiB | 18.4 MiB in 213 files |
+| 60 | 226 ms | 32.4 MiB | 28.6 MiB in 243 files | 292 ms | 41.4 MiB | 36.1 MiB in 243 files |
+| 90 | 308 ms | 46.9 MiB | 42.9 MiB in 273 files | 403 ms | 59.4 MiB | 53.9 MiB in 274 files |
+| 3 days with the window | 0.2 to 1.3 s | 19.5 MiB | 14.9 MiB in 215 files | 1.5 s | 34.1 MiB | 18.9 MiB in 216 files |
+
+- **The pass reads the whole of `reclaim/`**, so it grows with the history. That is the daily check, which goes through every link. The links take some
+  200 bytes a commit. By these numbers, 90 days of 10 commits a second would be some 16 GB, and the check would take two minutes from the cache and longer
+  from a disk. That is worked out and not measured. The group clears nothing meanwhile, and commits and reports do not wait.
+- **With a window, about a second of the pass** is the wait until the log holds the new cut.
+- An hourly look took 7 to 17 ms. At most 13 files were open at once in the whole process.
+- **The first clean-up:** the older versions could not be read after 0.8 s and 0.7 s. The space was back after 184 s and 281 s: 3.4 of 5.4 GiB, and 4.3 of
+  6.6 GiB. That is the pace of `rewrite_rate`, 16 MiB a second.
+- After a new line, `admin space` can say for one look that a block cannot be cleared now. The lookup service hears about a second late that the log
+  holds the line.
+
+A first run was thrown away. It took a look for over when the report was new, which is before the check, and so showed 3 MiB read where there were 47.
+
+**What the build settled:**
+
+| Question | Answer |
+| --- | --- |
+| Who moves the cut | The marker works it out, the collector asks the lookup service, and that sends it to the primary with the line. The lookup service refuses it if the retention has been set anew meanwhile |
+| When a marker drops a version | Once it has read the cut in a committed entry. From then on no primary gives the version |
+| Where a cut falls | On the entry that made the version, at the end of a period. A version can so stay about an hour longer than the window says |
+| Which clock counts | The sweeper's `now`, against the times in the entries. It is not raised to the last entry's time. One entry from a clock years ahead would otherwise drop everything before it |
+| The sums after a cut has moved | Counted again for every block up to the highest id that was dropped, before anything is cleared. The newest version is checked first |
+| `RewriteEnd::Missing` with two sweepers | No fault while some partition's cut is above its marker's base: the other sweeper has cleared what this one still counts |
+| Work that reads its own expired data | `Reclaimed` too. The transaction asks for the line as well as for the cut |
+| How many files are open | A scan opens a file when its ids come up. The daily check needs about two at once, however many there are |
+| A report from the SQL server | The last one made. A new look can take long, and a server that stops waits for its requests |
+
+**A fault from step 3, found by the server's test.** A primary answered the lookup service only once its log held all it had been asked for. If a new
+line is picked more often than the request is repeated, that is never so. The log had each line soon, and the lookup service never knew, so no block of
+the group was given back. The default intervals, an hour and half a second, do not meet it. A primary now answers each time with what its log holds.
+
+**Departures:** section 7 has the report on a running server made on request, and it is the last one instead. The lookup service does not journal a cut that it has
+taken. The log holds it soon, and after a crash before that the sweeper asks again. (Step 7 changed this: the cut is journaled now.)
+
+**Tests.** `reclaim/tests/retention.rs` reads every version soon after its commit, and again after each round through an empty cache. Each from the cut on
+must be whole, and each before it must be `Reclaimed`. It runs beside random work, with faults and crashes, with two sweepers whose periods end at
+different times, with a window set late and taken back, and over a simulated year. `reclaim/marker/files/tests.rs` leaves the marker's directory as a crash could
+at each step of a new base and of a join. The primary's rules are driven by hand in `partition_tests/by_hand.rs`.
+
+**Deliberate breaks**, 29 in all, each of which a test now catches:
+
+- **What is kept:** every entry counted for `at_least`; the window left out; `at_least` left out; a cut from an old retention taken; the config set
+  above the journal; a window that is too short taken; versions dropped with `clear` off.
+- **The log and the primary:** later entries without the cut; a cut past the head taken; the base not checked on arrival, or not again in the queue;
+  versions before the cut given; the worker told of roots before the cut; the lookup service answered only once the log holds everything.
+- **Readers:** a view that never asks whether its version is gone, or that always says so; a transaction that never asks.
+- **The marker's files:** old periods left at a start; the highest dropped id not told; a new marker started at the first version.
+- **The collector:** the sums not counted again; no check before clearing; a dropped block taken for a fault; a new retention, or another sweeper's
+  cut, left until the next day; a pass at each restart; blocks above the line cleared; a partition with no window left out when a block's used
+  data is listed, or when the sums are made too.
+
+Four got through at first. The check on arrival was hidden by the one in the queue, no test looked at what a worker is told, and two were hidden because the
+tests make a pass every two seconds. Each has a test of its own now. A fifth was caught, but not by the test meant for it: in the test of an upload that
+outlives its versions, no version had been dropped yet when the upload was stored again. The test now checks that they are gone.
+
+### Step 7: snapshots (24 December 2026)
+
+**Built:** `Retention::snapshots` and `Snapshots`, the list of snapshots in the lookup service's journal (`Record::CutMoved`), how the marker picks and
+holds them (`reclaim/marker/snapshots.rs`), `Kept::snapshots`, reads of a snapshot by index and by time, `--snapshots` for `admin retention` and for
+`magoidb-server admin ... retention`, the code `SnapshotsTooClose` (208), and `snapshots` and `keptSnapshots` in the JavaScript library.
+
+**The gate's numbers** (the laptop server, the load tool's `history`, one server of each kind, one writer, syncing off, two runs side by side). The files were
+mostly in the system's cache but where the table says otherwise.
+
+**A year** of one commit every 90 seconds to 100,000 rows, with a window of 30 days. One system had no snapshots. The other kept one a day for 180 days
+(`--snapshots 1d:180d:10`). The window covers the newest 30 of the 180 days, so the snapshots level off at 149:
+
+| Days after the first clean-up | 1 | 90 | 150 | 240 | 330 |
+| --- | --- | --- | --- | --- | --- |
+| Snapshots | 5 | 94 | 149 | 149 | 149 |
+| The daily pass, without snapshots | 1.2 s | 1.2 s | 1.2 s | 1.1 s | 1.2 s |
+| and with | 1.2 s | 1.3 s | 1.4 s | 1.4 s | 1.4 s |
+| Read by the pass, without snapshots | 7.9 MiB | 8.0 MiB | 8.0 MiB | 8.7 MiB | 8.8 MiB |
+| and with | 8.5 MiB | 17.3 MiB | 24.4 MiB | 27.1 MiB | 32.1 MiB |
+| `reclaim/`, without snapshots | 5.9 MiB, 194 files | 5.8 MiB, 194 | 5.8 MiB, 194 | 6.0 MiB, 194 | 6.0 MiB, 194 |
+| and with | 6.0 MiB, 199 files | 8.2 MiB, 288 | 9.7 MiB, 343 | 10.2 MiB, 343 | 10.9 MiB, 343 |
+
+At the end the newest version used 23 MiB. Older versions used 0.8 GiB without snapshots and 1.5 GiB with them.
+
+**The time to start** after that year. The first look is counted from the start, and the look an hour later by itself:
+
+| | Without snapshots | With 149 |
+| --- | --- | --- |
+| In the cache: started | 144 ms | 136 ms |
+| The first look was over | 150 ms | 148 ms |
+| The look an hour later took | 7 ms | 9 ms |
+| Nothing cached: started | 1.0 s | 3.1 s |
+| The first look was over | 1.0 s | 3.2 s |
+| The look an hour later took | 4 ms | 12 ms |
+
+- **The sweeper adds at most 0.1 s to a start.** The rest of the 3.1 s passes before its first look. The system with snapshots had 5,946 block files
+  and the other had 3,488. Each start was measured once, and what the time went to was not traced.
+- **The pass reads the snapshots' files several times over.** The collector asks for what is used in pieces of 16,384 blocks, and each piece reads at least
+  a page of every file that reaches into it. These reads come from the system's cache, so they add little time here. They grow with the number of
+  snapshots times the size of the data (`docs/remaining_work.md`).
+
+**The first clean-up of 90 days** of 100 commits an hour, with a window of 30 days, as in step 6. Now 60 days before the window become a snapshot each,
+all at once:
+
+| | 100,000 rows, step 6 | with snapshots | 1,000,000 rows, step 6 | with snapshots |
+| --- | --- | --- | --- | --- |
+| Older versions cannot be read after | 0.75 s | 0.75 s | 0.65 s | 0.66 s |
+| The sums are right again after | 0.8 s | 1.6 s | 0.9 s | 3.9 s |
+| The space is back after | 184 s | 230 s | 281 s | 292 s |
+| Used by older versions then | 1.9 GiB | 2.2 GiB | 2.2 GiB | 3.1 GiB |
+| Files in `reclaim/` | 215 | 253 | 216 | 253 |
+
+- **A snapshot costs one file and one walk of what differs from the next version.** Of these, one a day held some 5 MiB on the small table and 15 MiB on the large one.
+- **A snapshot an hour**, 2,112 of them at once: the daily pass grew from 1.1 s to 1.5 s, a second of which is the wait for the log. `reclaim/` was 2.5 MiB
+  in 2,161 files. The first look after a start took 0.3 s, and 1.5 s with nothing cached.
+- At most 14 files were open at once in the whole process.
+- The first, the middle and the last snapshot of each run were read whole at the end.
+
+**What the build settled:**
+
+| Question | Answer |
+| --- | --- |
+| Which version is a snapshot | The one that was the newest at a multiple of `every` since 1970, in UTC. With a day, that is each midnight. Two sweepers pick the same ones, and a stop of some days leaves no gap |
+| Who has the list | The lookup service's journal alone. The marker proposes, and what counts as used goes by the list |
+| What can become a snapshot | A version between the last cut and the new one. Everything before the last cut was decided on then, and its blocks may be gone |
+| When a marker may say what is used | Once it has compared its files with the list and made those that are missing. It does so at each start and at each new cut |
+| How a reader learns of a snapshot | The primary answers `Reclaimed` with the root. The client then asks the lookup service whether a snapshot has it |
+| A window taken back | With `forever` nothing is dropped any more, snapshots included |
+| How close snapshots can be | An hour (`LookupConfig::closest_snapshots`), since a cut falls between the hourly lines. A partition keeps 10,000 at most, so that the list fits in a message |
+
+**Departures from sections 4 and 5:**
+
+- **The chain goes backwards.** The plan held a snapshot as its links against the one *before* it. It is now what the snapshot uses and the *next newer*
+  kept version does not. The oldest snapshot is the one that goes, and then one file is removed and no other changes. In the other direction the next
+  snapshot would have to be walked whole each day. The price is that the newest snapshot's file is made again when the cut moves, by one walk of what differs.
+- **The cut is journaled** by the lookup service, together with the snapshots, before it goes to the log.
+- **A rule with moments further apart does not thin** the snapshots there are. They go as they grow too old.
+- **The daily check walks the newest version alone**, as before, and no snapshot (`docs/remaining_work.md`).
+
+**A fault that the tests found:** the marker sorts what a version uses in files of its own. It now has two such lists at once, that of the new base and that
+of a snapshot, and both used the same file names. Each list has its own now.
+
+**Tests.** `reclaim/tests/snapshots.rs` runs random work with snapshots, with faults, with two sweepers, with lost and damaged files, and over a simulated year.
+Every version is read soon after its commit and again after each round, and one that a snapshot holds must be whole. The snapshots are compared with the
+log: each is the version of some moment, and each moment has its version. At the end a full walk finds exactly what is stored. `marker/files/tests.rs` leaves the
+directory as a crash could at each step of a change to the chain. `lookup/tests/retention.rs` has the rules of the list, and `local.rs` a reshape.
+
+**Deliberate breaks**, 16 in all, each of which a test now catches:
+
+- **The marker's files:** a start that does not compare the snapshots with the list; the newest snapshot's file not made again with a new base; the chain
+  taken as it lies after a crash; the chain left out of what is used; the ids of removed files not told; two sorted lists in the same files.
+- **What is picked:** any entry with the root taken for the snapshot; one moment left out; the version of the first moment dropped; `at_least` not looked at in a
+  first clean-up; snapshots dropped where every version is kept.
+- **The lookup service:** any version taken as a snapshot; snapshots too close taken.
+- **Readers and the collector:** an open view that takes a snapshot for gone; the sums not counted again after a snapshot was dropped; a block cleared by another
+  sweeper after it dropped a snapshot taken for a fault.
+
+Two got through at first, the last of these and that of `at_least`. Each has a test now.
+
+**The user accepted the gate as built** (24 December 2026).
+
+### Step 8: documents and tidy-up (24 December 2026)
+
+Steps 3 to 7 had changed the documents of their areas as they went. This step read every living document and the comments of
+the code for what was left.
+
+**Corrected:**
+
+- **The client guide** said in three places that the blocks of a dropped upload or a rejected commit stay on the disk. They are given
+  back after `unfinished_for`. The guide now also says that an old version cannot be made the head again.
+- **The README of the project** said that space is never given back and that every version stays readable for ever.
+- **The operator's document** now says that no command goes back to an old version.
+- **The rules files** no longer call this plan partly built, and `client-guide.md` says which changes to the sweeper reach the guide.
+- **`docs/remaining_work.md`** has what section 10 leaves, which was only here before. `AGENTS.md` lists no unbuilt plan any more.
+
+The JavaScript library's README, the protocol and the SQL server's document needed no change.
+
+**Two tests of section 8 were missing**, and are built:
+
+- `reclaim/tests/short_runs.rs` has a system that runs for two minutes a day, at the default intervals. Its blocks are sealed, its unused
+  space comes back and its old versions go.
+- `lookup/tests/line.rs` has a group that nobody writes to, which gets no more lines.
+
+**Deliberate breaks**, three, each caught: a line picked whether it passes a block or not; the time between two lines counted from the start of the
+system; the time of the last pass counted from there too.
+
+### After a review of all steps (24 December 2026)
+
+The user had the finished work reviewed. Every finding was checked against the code, and all of them held.
+
+**A fault that lost snapshots.** `Marker::pick` worked out which snapshots go from the marker's own base. The base can be behind the cut
+that the lookup service has: the sweeper stopped between moving the cut and taking it up, or another sweeper moved it. If the retention was then
+made longer, so that no new cut was due, the marker took the time of its old base for that of the cut. It dropped every snapshot but the
+`at_least` newest, for good. A test did just that and lost all eight snapshots. The marker now starts from the lookup service's cut, and refuses to
+answer if it has not looked at the version there yet. What `try_retention` says of such a partition is right now too.
+
+**Smaller faults, each fixed:**
+
+- **The JavaScript library** gave 1 January 1970 for `since` where no version had been dropped. It gives `null` now, and the protocol's document says
+  what the 0 means. The test vector had another time than the server sends.
+- **The blocks to count again** after a cut could be too few, if the marker had also gone further on in a step the collector had not seen. Unused space
+  then came back later than it could. The review named one way to this, a marker that starts again at another sweeper's cut. A sweeper that stops
+  between a new base and the count was another.
+- **Two sweepers** could together add more than the 10,000 snapshots of a partition. The lookup service keeps to the limit itself now.
+- **A search for snapshots** that the end of the system cuts short gives an error, and no longer a part of the list.
+- **`admin retention`** shows a rule that is saved while every version is kept, says that versions go only if some do, and refuses an option given
+  twice.
+- **Documents:** how old the server's report can be, the errors of a retention in the client guide, the scenario `history` in the load tool's rules, and
+  the entry on listing databases in `docs/remaining_work.md`.
+
+**Deliberate breaks**, six, each caught: the base taken in place of the cut; an answer given before the cut was looked at; the reach of the last step taken
+wherever the marker is; a step before it not noticed; no limit in the lookup service; `since` given where nothing was dropped. The search that is cut
+short has no test, because a marker that is being stopped sends no answer.

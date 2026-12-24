@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 23 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 24 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -650,7 +650,7 @@ other choice, **all confirmed by the user the same day**, after two reviews. The
 - 1 and 16: sealed files are rewritten under the same block ids, and partitions are put in groups that
   share no block file.
 
-The plan is not built; the build waits for the user's word.
+The plan is built (24 December 2026). Its gates' decisions are in its Implementation notes.
 
 **The assumptions of `docs/sql-from-rows-plan.md`**, written on 22 December 2026: ten, each with its
 other choice, **all confirmed by the user as written the same day**. The ones that decide most: only
@@ -725,7 +725,7 @@ The plan is built (6 December 2026); its gates' decisions are in its Implementat
 
 **The assumptions of `docs/commit-log-plan.md`**, written on 5 December 2026: nine, each with its other choice,
 **all confirmed by the user as written the same day**. The one that sets its reach is the first: the files are not
-cut, so every version stays readable; cutting them waits for reclaiming space (section 5).
+cut, so every version stays readable. Reclaiming space has since been built, and leaves them uncut too (section 5).
 
 **The assumptions of `docs/sql-stop-plan.md`**, written on 4 December 2026: nine, each with its
 other choice, **all confirmed by the user as written the same day**. One point was decided before it
@@ -1215,34 +1215,62 @@ section it comes from. An item several plans list is written once.
 - **Cutting a partition's old entries** (`docs/commit-log-plan.md`, section 11 and assumption 1; partition
   plan, section 18; single-server plan, section 14). Built on 5 December 2026 for the memory: a member keeps
   8,192 to 16,384 entries in memory and its `<id>.log`, and moves the older ones to `<id>.old`, which grows by
-  45 bytes a commit for ever, so that every version stays readable. Cutting it waits until reclaiming space
-  says which versions are kept; then a replica behind the cut starts from an entry's index, epoch and root,
-  which is what the log's start holds. The other choices the plan put aside: `<id>.old` as a file for each
+  69 bytes a commit for ever. Old versions can be dropped since 24 December 2026, and each partition's cut says
+  which are kept, but the entries stay (`docs/reclaim-space-plan.md`, assumption 12): they are some 0.2% of what a
+  commit writes, and they answer a commit that is sent again. If they are cut, a replica behind the cut starts from an
+  entry's index, epoch and root, which is what the log's start holds. The other choices the plan put aside: `<id>.old` as a file for each
   million entries, which a cut could delete whole and a backup tool would copy once (assumption 2), and
   fewer entries in memory where a server holds thousands of partitions (assumption 3).
 
 ### Storage, space and the tree
 
-- **Reclaiming space has a plan**, `docs/reclaim-space-plan.md` (23 December 2026), whose sixteen assumptions the
-  user confirmed. Steps 1 and 2 of its 8 steps are built, and nothing is deleted yet. It takes up
-  the next entry but for the records of dropped tables and columns, and leaves the partitions' old entries
-  uncut.
+The first entries are what `docs/reclaim-space-plan.md` leaves. It is built: the space of what no version uses is given back,
+and old versions are dropped where a retention says so.
+
+- **Rolling back**, which makes an old version the head again (its section 10). An entry with the old root is easy to
+  add. What clients hold is not: a `tables::Db` has row ids leased from the versions rolled away, and the table's
+  counter would go back and hand them out again. It needs a plan of its own.
+- **Joining thin block files** (section 10). A file that is written again keeps its id, so files get smaller and their
+  number falls only as they die whole. After a year of one commit every 90 seconds there were 3,488 files for 1.1 GiB, and
+  5,946 for 1.8 GiB with a snapshot a day. A start with nothing cached took 1 s and 3 s.
+- **Unfinished work that holds the line back** while it runs, in place of the 24 hours of `unfinished_for` (section 10 and
+  assumption 3). A transaction or an upload could then take longer than that.
+- **The sweeper over several machines** (section 10), which waits for a transport between them. The lookup service would have to
+  give each marker and collector to a server, and to another when that one is lost.
+- **Moving a partition to another group** (section 10), which means writing all that it holds again.
+- **Shortening the lookup service's journal**, which only grows (section 10).
+- **The daily check reads all links of a partition.** With every version kept they grow with the history. By the measured
+  sizes, 90 days of 10 commits a second would be some 16 GB to read a day (step 6's notes). That has not been measured.
 - **The sweeper on a tree much larger than its cache** has not been measured (`docs/reclaim-space-plan.md`, step 2's
   numbers). It reads the branches of the older version again there.
-- **A failure of the JavaScript library's tests seen once** (23 December 2026). One file of 12 tests failed as a whole,
-  `server/statements` or `unit/script-commit`, in the first run after `magoidb-server` was built. Its output was not
-  kept. Nine whole runs and 90 runs of those two files passed after it.
-- **Reclaiming space** (B-tree plan, section 13; block-services, section 15; partition, section
-  18; table model, section 16; schema change, section 14). Nothing is freed, so the store only
-  grows. It means deciding which versions are kept (the commit log defines the roots) and freeing
-  what only the others use, by a reference count for each block or by a sweep that marks from the
-  kept roots, which also finds the orphans of partial flushes and of rejected and merged commits.
-  A sweep needs the `BlockStore` to list its keys. Blocks must be found by walking from the
-  roots, since `clone_record` shares leaves between trees that different clients wrote; trees
-  still being built must be spared (`max_base_age`, once entries carry a real time); and sealed
-  blocks are rewritten to remove orphans and dead allocations. With it go the records of dropped
-  tables, and a dropped column: a call that writes every row again, and one that removes its
-  large values' records.
+- **The SQL server has no option for the sweeper's settings**, such as `unfinished_for` and `clear`. It runs with the
+  library's defaults.
+- **A commit loop does not start again after `Reclaimed`.** `transact` runs its closure again only for a rejected commit, and this
+  error comes from a read inside the closure. A transaction gets it only if its version is dropped while it is open, or if
+  it reads back work of its own that is a day old. The JavaScript library's loop does run it again.
+- **The daily check does not walk the snapshots**, only the newest version of each partition (`docs/reclaim-space-plan.md`,
+  step 7). A fault that loses a snapshot's block is found by whoever reads the snapshot.
+- **The daily pass reads the files of snapshots several times over.** It asks for what is used in pieces of 16,384 blocks, and
+  each piece reads at least a page of every file that reaches into it. With 149 snapshots of a small partition it read 32 MiB
+  where the files held 11 MiB. A large partition with thousands of snapshots has not been measured.
+- **Snapshots are chosen by time alone.** There is no call to keep one version of the user's choice, and a snapshot can be
+  dropped only once it is the oldest. A rule with moments further apart does not thin those there are.
+- **A stopped group cannot be started again on a running SQL server.** `admin space DIR --restart` needs the server stopped.
+- **A block with a server away is not rewritten** until the server is back, or another has taken its place
+  (`docs/reclaim-space-plan.md`, step 4).
+- **A block server remembers the order of its messages for each freed block** until it restarts. That is some tens of
+  bytes a block.
+- **Node itself crashes at times on Windows** while it runs the JavaScript library (24 December 2026, Node 24.15). The process
+  ends with the code 3221226505 (`0xC0000409`) and prints nothing, so a test file fails as a whole, or a snippet of the
+  README does. A small program that connects, runs a query and closes crashed once in 1,466 runs, 12 at a time, and an
+  empty program never in 6,598. The library has no native code, so the fault lies in Node. The likely cause is a fault in
+  libuv, Node's I/O library: turning on TCP keep-alive on Windows passes the system a structure whose size is not set, which can
+  overwrite the stack (libuv commit `aabb7651de`). The library turns keep-alive on for each connection. Node 24.16.0 has
+  the fix. This is not confirmed: 6,993 small programs with a plain socket and keep-alive did not crash, and a fixed version
+  has not been run here. It may also explain the two whole-file failures of 23 December 2026, whose exit codes were not kept.
+- **Reclaiming the records of dropped tables and columns** (table model, section 16; schema change, section 14). The
+  newest version still holds them, so the sweeper counts them as used. A dropped table needs its records removed. A
+  dropped column needs a call that writes every row again, and one that removes its large values' records.
 - **Removing a range of keys** in the tree, which `drop_table` and the reclaiming of a dropped
   column would use. (Streaming a large BLOB in, named beside it in the table model's section 16, is built:
   `tables::Db::upload`.)
@@ -1376,9 +1404,10 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
   which may take 30 s at the most, so beside other commits it could stay in doubt for good. Cloning whole subtrees
   (section 5, "Skipping the subtrees two trees share"), or larger leaves, would lift that, and the memory it takes,
   which grows with the value too (591 MiB at the peak for 4 GiB, 914 MiB for 16).
-- **Blocks of uploads never stored**, which whatever reclaims space must free, sparing one not yet used.
 - **Statements prepared on the server**, which would save the parse alone.
-- **Listing databases**, which needs a list of partitions first.
+- **Listing databases** for a profile that is no administrator. The lookup service lists its
+  partitions to the sweeper (`ListPartitions`), but no client call or request asks for that. An
+  administrator finds the names in the report of `retention`.
 - **One statement with many sets of parameters**, in place of a batch's part for each; and **a batch run
   again by the server** after a conflict (21).
 - **SCRAM** beside TLS (5), **a transaction of one statement run again by the server** (7), and **a

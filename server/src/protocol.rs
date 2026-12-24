@@ -16,6 +16,7 @@ mod tests;
 
 use std::fmt;
 
+use magoidb::engine::{RetentionChange, RetentionReport, Space};
 use magoidb::model::tables::{self, Type};
 
 pub use code::Code;
@@ -227,6 +228,15 @@ pub enum Request {
         name: String,
     },
     ListProfiles,
+    /// What the stored bytes are used for, as the sweeper last found it.
+    GetSpace,
+    /// How long old versions of a database are kept, or, if none is named, those of every one
+    /// and of those made later. Without `apply` the answer says what `change` would do.
+    Retention {
+        database: Option<String>,
+        change: RetentionChange,
+        apply: bool,
+    },
     Stop,
 }
 
@@ -359,6 +369,8 @@ pub enum Answer {
         index: u64,
     },
     Profiles(Vec<ProfileInfo>),
+    Space(Space),
+    Retentions(RetentionReport),
     Error(Failure),
     /// Unasked: the server ended the transaction.
     Ended(Failure),

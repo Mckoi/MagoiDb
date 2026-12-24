@@ -338,6 +338,8 @@ fn the_pause_for_a_primary_grows_from_10_ms_to_half_the_request_timeout() {
     reply(&lookup, client, request, &located(primary.id(), 1));
     let (_, request, _) = next(&primary);
     let head = Message::Head {
+        line: 0,
+        cut: 0,
         index: 1,
         root: None,
         epoch: 1,

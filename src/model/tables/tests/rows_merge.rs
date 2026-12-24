@@ -434,6 +434,7 @@ fn rejections_decode_and_others_do_not() {
         Vec::new()
     )));
     assert!(worth_another_attempt(&CommitRejection::BaseTooOld));
+    assert!(worth_another_attempt(&CommitRejection::Expired));
     assert!(worth_another_attempt(&CommitRejection::Stale));
     assert!(!worth_another_attempt(&CommitRejection::Busy));
     let err = engine::Error::Io(std::io::Error::other("x"));

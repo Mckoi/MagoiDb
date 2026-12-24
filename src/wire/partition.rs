@@ -153,6 +153,13 @@ pub struct LogEntry {
     pub cut: u64,
 }
 
+/// The line and the cut that a log holds at some entry (see [`LogEntry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Bounds {
+    pub line: u64,
+    pub cut: u64,
+}
+
 impl LogEntry {
     pub fn is_no_op(&self) -> bool {
         self.commit_id == 0
@@ -217,6 +224,11 @@ pub enum CommitRejection {
     /// clean-up of that group could delete them while this partition uses them. Only a
     /// fault in a client causes this.
     WrongGroup,
+    /// The commit wrote to a block below the group's line (see [`LogEntry::line`]), so
+    /// some of its blocks may be deleted already. Its work began longer ago than
+    /// uncommitted work is protected for. Start again from the new head, which writes new
+    /// blocks.
+    Expired,
 }
 
 impl CommitRejection {
@@ -238,6 +250,7 @@ impl CommitRejection {
             CommitRejection::Unavailable => w.u8(5),
             CommitRejection::Superseded => w.u8(6),
             CommitRejection::WrongGroup => w.u8(7),
+            CommitRejection::Expired => w.u8(8),
         }
     }
 
@@ -257,6 +270,7 @@ impl CommitRejection {
             5 => CommitRejection::Unavailable,
             6 => CommitRejection::Superseded,
             7 => CommitRejection::WrongGroup,
+            8 => CommitRejection::Expired,
             _ => return Err(WireError::Invalid("unknown commit rejection")),
         })
     }
@@ -268,7 +282,12 @@ pub enum Outcome {
     /// Take the proposal's root as it is.
     Accept,
     /// Take this root, which the function built on the head and the worker flushed.
-    Merged(Option<u128>),
+    /// `oldest` is the oldest block the worker stored anything of it in, or `None` if it
+    /// stored nothing.
+    Merged {
+        root: Option<u128>,
+        oldest: Option<u64>,
+    },
     Reject(CommitRejection),
     /// The worker could not finish the job: a block store error, the time limit, or a
     /// fault in the function.
@@ -279,9 +298,10 @@ impl Outcome {
     pub(crate) fn encode(&self, w: &mut Writer) {
         match self {
             Outcome::Accept => w.u8(0),
-            Outcome::Merged(root) => {
+            Outcome::Merged { root, oldest } => {
                 w.u8(1);
                 w.option_u128(*root);
+                w.option_u64(*oldest);
             }
             Outcome::Reject(reason) => {
                 w.u8(2);
@@ -294,7 +314,10 @@ impl Outcome {
     pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(match r.u8()? {
             0 => Outcome::Accept,
-            1 => Outcome::Merged(r.option_u128()?),
+            1 => Outcome::Merged {
+                root: r.option_u128()?,
+                oldest: r.option_u64()?,
+            },
             2 => Outcome::Reject(CommitRejection::decode(r)?),
             3 => Outcome::Failed,
             _ => return Err(WireError::Invalid("unknown outcome")),

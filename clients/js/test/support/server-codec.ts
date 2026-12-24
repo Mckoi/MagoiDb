@@ -23,6 +23,9 @@ export interface TestFailure {
   details?: [string, string][];
 }
 
+/** Its two numbers, and those of its snapshots. */
+export type WrittenRetention = [bigint, bigint, [bigint, bigint, bigint] | null];
+
 export type ServerMessage =
   | {
       kind: 'Welcome';
@@ -50,6 +53,19 @@ export type ServerMessage =
   | { kind: 'Data'; bytes: Uint8Array }
   | { kind: 'Committed'; index: bigint }
   | { kind: 'Profiles'; profiles: [string, boolean, boolean][] }
+  | {
+      kind: 'Space';
+      /** Its number, its line and five sizes, when it was looked at, what holds it, why it stopped. */
+      groups: [number, bigint[], bigint | null, string | null, string | null][];
+      /** Its name, its group, three numbers from its head on, its retention and what is kept. */
+      partitions: [string, number, bigint[], WrittenRetention, bigint[]][];
+    }
+  | {
+      kind: 'Retentions';
+      /** Its name, its retention and what that leaves. */
+      partitions: [string, WrittenRetention, bigint[]][];
+      later: WrittenRetention | null;
+    }
   | { kind: 'Error' | 'Ended' | 'Goodbye'; failure: TestFailure };
 
 const KINDS: Record<ServerMessage['kind'], number> = {
@@ -68,6 +84,8 @@ const KINDS: Record<ServerMessage['kind'], number> = {
   Error: 140,
   Ended: 141,
   Goodbye: 142,
+  Space: 143,
+  Retentions: 144,
 };
 
 class Out {
@@ -125,6 +143,12 @@ class Out {
       this.u8(7);
       this.u32(v.upload);
     }
+  }
+  retention([versions, atLeast, snapshots]: WrittenRetention): void {
+    this.u64(versions);
+    this.u64(atLeast);
+    this.u8(snapshots === null ? 0 : 1);
+    snapshots?.forEach((n) => this.u64(n));
   }
   failure(f: TestFailure): void {
     this.u16(f.code);
@@ -205,6 +229,43 @@ export function encodeAnswer(m: ServerMessage, request: number, transaction: num
         out.text(name);
         out.u8(admin ? 1 : 0);
         out.u8(enabled ? 1 : 0);
+      }
+      break;
+    case 'Space':
+      out.u32(m.groups.length);
+      for (const [group, sizes, lookedAt, ...texts] of m.groups) {
+        out.u32(group);
+        sizes.forEach((n) => out.u64(n));
+        out.u8(lookedAt === null ? 0 : 1);
+        if (lookedAt !== null) {
+          out.u64(lookedAt);
+        }
+        for (const text of texts) {
+          out.u8(text === null ? 0 : 1);
+          if (text !== null) {
+            out.text(text);
+          }
+        }
+      }
+      out.u32(m.partitions.length);
+      for (const [name, group, numbers, retention, kept] of m.partitions) {
+        out.text(name);
+        out.u32(group);
+        numbers.forEach((n) => out.u64(n));
+        out.retention(retention);
+        kept.forEach((n) => out.u64(n));
+      }
+      break;
+    case 'Retentions':
+      out.u32(m.partitions.length);
+      for (const [name, retention, left] of m.partitions) {
+        out.text(name);
+        out.retention(retention);
+        left.forEach((n) => out.u64(n));
+      }
+      out.u8(m.later === null ? 0 : 1);
+      if (m.later !== null) {
+        out.retention(m.later);
       }
       break;
     case 'Error':

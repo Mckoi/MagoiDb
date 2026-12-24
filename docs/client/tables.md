@@ -84,7 +84,7 @@ Every fallible call returns `engine::Error`. Model-specific errors are returned 
 | `partition()`, `collations()` | Returns the underlying partition handle or the handle's `Collations` set. |
 | `Db::with_collations(&partition, collations)` | Opens a handle with a custom `Collations` set (section 5). |
 | `with_probe_cache(on)` | Returns a handle whose transactions and views cache rows read during index searches (section 9). Off by default. |
-| `begin()`, `view()`, `view_at(index)` | Starts a transaction at the current head, opens a read-only view at the current head, or opens a view at log entry `index`. |
+| `begin()`, `view()`, `view_at(index)` | Starts a transaction at the current head, opens a read-only view at the current head, or opens a view at log entry `index`. `view_at` fails with `PartitionError::Reclaimed` for a version that has been dropped ([`introduction.md`](introduction.md), section 4). |
 | `upload()` | Streams a `BLOB` to storage without an open transaction and without holding the payload in memory (section 4). |
 | `reserve_ids(&table, n)` | Pre-leases `n` row IDs into the handle's cache (section 7). |
 
@@ -239,7 +239,9 @@ A `Table` handle reflects the table's schema from the partition version where it
   assert_eq!(first, [7; 4]);
   ```
 
-  Uploaded values cannot be stored in an indexed column because index operations read indexed values in full. An upload that is never stored in any row is invisible to all transactions, though its blocks remain on disk.
+  Uploaded values cannot be stored in an indexed column because index operations read indexed values in full. An upload that is never stored in any row is invisible to all transactions, and its space is given back some time after 24 hours.
+
+  An upload can be stored for at least 24 hours after it begins (`ReclaimConfig::unfinished_for`). After that, a write that stores it is refused with `engine::Error::UploadExpired` before it changes anything, so the transaction remains usable. Upload the bytes again. If the upload reaches that age between the write and the commit, the commit is rejected as `Expired`.
 - **Projected reads (`get_of` and `rows_of`):** Read only the columns specified in a `Chosen` handle, in the specified order. The row's main entry is still read in full, but unchosen columns are skipped without constructing `Value` instances, and out-of-line records for unchosen large values are not read:
 
   ```rust
@@ -493,7 +495,7 @@ A commit rejection is returned as `Error::Rejected` containing `CommitRejection:
 - **`Rejection::Serialization { table, row }`:** Another commit modified state that this transaction relied on—the specific row, the table itself if `row == 0`, or the catalog if `table == 0`. Retrying the transaction on the new head can resolve it.
 - **`Rejection::Constraint { table, index, row }`:** A unique index on the head already holds the key written for `row` on another row. Retrying will fail again. Use `Table::index_by_id(index)` to retrieve the index's definition and name.
 
-Use **`tables::worth_another_attempt(&reason)`**—not `model::worth_another_attempt`—to decide whether to retry in a commit loop. It returns `true` for serialization failures, `BaseTooOld`, and `Stale`, and `false` for constraint violations:
+Use **`tables::worth_another_attempt(&reason)`**—not `model::worth_another_attempt`—to decide whether to retry in a commit loop. It returns `true` for serialization failures, `BaseTooOld`, `Expired`, and `Stale`, and `false` for constraint violations:
 
 ```rust
 use magoidb::engine::Head;
@@ -601,7 +603,7 @@ The `tables` model does not support:
 
 - **Joins, aggregates, or arbitrary sorting** directly in its own API. Use `magoidb::sql` ([`sql.md`](sql.md)) for DDL, single-table writes, expressions, multi-table joins (with indexed lookups or materialized inputs), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, cost-based index selection, multi-index reads, and column projection.
 - **Renaming** tables, columns, or indexes; **changing** a column's type or collation; or **dropping** a column together with its indexes in a single call.
-- **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted.
+- **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted, and no version that had them is kept.
 - **Foreign keys, `CHECK` constraints, or default values** (a column's fill value is not a default).
 - **Descending indexes** or **partial-value (prefix-only) indexes**.
 - **Read-set conflict detection (serializable isolation):** Two concurrent transactions can each read what the other modifies and both commit (write skew), and rows inserted after a transaction starts are not visible to it (phantoms). To guard a row against concurrent modification, the transaction must write to it.

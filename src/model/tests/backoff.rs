@@ -39,6 +39,7 @@ fn the_defaults_and_the_bounds() {
         CommitRejection::Stale,
         CommitRejection::Conflict(vec![1]),
         CommitRejection::BaseTooOld,
+        CommitRejection::Expired,
     ] {
         assert!(worth_another_attempt(&reason), "{reason:?}");
     }

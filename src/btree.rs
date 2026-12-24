@@ -24,8 +24,8 @@
 //! Under memory pressure, the oldest pending changes are written early, but only a
 //! flush produces a valid stored tree.
 //!
-//! The tree never frees a block. Each flush returns a [`Snapshot`], and every earlier
-//! snapshot stays readable through the `_at` methods.
+//! The tree never frees a block. Each flush returns a [`Snapshot`], and an earlier snapshot
+//! is read through the `_at` methods for as long as the store has its blocks.
 //!
 //! # Example
 //!
@@ -101,8 +101,8 @@ impl fmt::Display for RecordKey {
     }
 }
 
-/// A flushed version of the tree. Taking one costs nothing, because the blocks it
-/// needs are never freed.
+/// A flushed version of the tree. Taking one costs nothing, because the tree never changes or
+/// frees a block. It can be read for as long as the store has its blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     root: Option<BlockKey>,

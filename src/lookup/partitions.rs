@@ -32,7 +32,11 @@ use std::io;
 use super::journal::Record;
 use super::{LISTED_AT_ONCE, LookupService};
 use crate::service::Outbox;
-use crate::wire::{HeldPartition, ListedPartition, Message, NodeId, PartitionMeta, Time, TreeCaps};
+use crate::wire::sweep::SnapshotSpan;
+use crate::wire::{
+    HeldPartition, KeptSnapshot, ListedPartition, MOST_SNAPSHOTS, Message, NodeId, PartitionMeta,
+    Retention, Time, TreeCaps,
+};
 
 /// One partition.
 #[derive(Debug)]
@@ -52,6 +56,12 @@ pub(super) struct Partition {
     /// Members that have not answered the current `Appoint`.
     unacknowledged: BTreeSet<NodeId>,
     last_appoint: Option<Time>,
+    retention: Retention,
+    /// The oldest version it keeps, but for its snapshots. The partition's log gets it soon
+    /// after it is set here.
+    cut: u64,
+    /// The versions before the cut that it keeps, in order.
+    snapshots: Vec<KeptSnapshot>,
 }
 
 #[derive(Debug)]
@@ -99,6 +109,8 @@ pub(super) struct Partitions {
     table: BTreeMap<u64, Partition>,
     names: BTreeMap<String, u64>,
     next_id: u64,
+    /// The retention an administrator set for partitions made later.
+    later_retention: Option<Retention>,
     /// Each registered partition server and when it was last heard from.
     servers: BTreeMap<NodeId, Time>,
     /// The partition servers seen as lost at the last check.
@@ -122,6 +134,7 @@ impl Partitions {
                 partition_id,
                 meta,
                 members,
+                retention,
             } => {
                 self.names.insert(meta.name.clone(), *partition_id);
                 self.table.insert(
@@ -136,9 +149,39 @@ impl Partitions {
                         election: None,
                         unacknowledged: BTreeSet::new(),
                         last_appoint: None,
+                        retention: *retention,
+                        cut: 0,
+                        snapshots: Vec::new(),
                     },
                 );
                 self.next_id = self.next_id.max(partition_id + 1);
+            }
+            Record::RetentionSet {
+                partition_id: None,
+                retention,
+            } => self.later_retention = Some(*retention),
+            Record::RetentionSet {
+                partition_id: Some(id),
+                retention,
+            } => {
+                if let Some(p) = self.table.get_mut(id) {
+                    p.retention = *retention;
+                }
+            }
+            Record::CutMoved {
+                partition_id,
+                cut,
+                added,
+                drop_before,
+            } => {
+                if let Some(p) = self.table.get_mut(partition_id) {
+                    p.cut = p.cut.max(*cut);
+                    p.snapshots.extend(added);
+                    p.snapshots.retain(|s| s.index >= *drop_before);
+                    // The sweeper keeps to the limit, but two of them may add at once.
+                    let most = p.snapshots.len().saturating_sub(MOST_SNAPSHOTS as usize);
+                    p.snapshots.drain(..most);
+                }
             }
             Record::EpochStarted {
                 partition_id,
@@ -206,12 +249,47 @@ impl Partitions {
                 partition_id,
                 group: p.meta.group,
                 name: p.meta.name.clone(),
+                retention: p.retention,
+                snapshots: SnapshotSpan::of(&p.snapshots),
             })
             .collect();
         Message::PartitionList {
             partitions,
             done: rest.next().is_none(),
         }
+    }
+
+    pub(super) fn id_of(&self, name: &str) -> Option<u64> {
+        self.names.get(name).copied()
+    }
+
+    pub(super) fn has(&self, partition_id: u64) -> bool {
+        self.table.contains_key(&partition_id)
+    }
+
+    /// The retention of a partition there is.
+    pub(super) fn retention(&self, partition_id: u64) -> Retention {
+        self.table[&partition_id].retention
+    }
+
+    /// The last cut taken for a partition there is.
+    pub(super) fn cut(&self, partition_id: u64) -> u64 {
+        self.table[&partition_id].cut
+    }
+
+    /// The snapshots of a partition there is, in order.
+    pub(super) fn snapshots(&self, partition_id: u64) -> &[KeptSnapshot] {
+        &self.table[&partition_id].snapshots
+    }
+
+    /// The retention an administrator set for partitions made later, if one did.
+    pub(super) fn later_retention(&self) -> Option<Retention> {
+        self.later_retention
+    }
+
+    /// The partitions of `group`.
+    pub(super) fn of_group(&self, group: u32) -> impl Iterator<Item = u64> + '_ {
+        (self.table.iter()).filter_map(move |(&id, p)| (p.meta.group == group).then_some(id))
     }
 
     /// Each partition that has a primary: its id, group and epoch, and the primary.
@@ -325,6 +403,7 @@ impl LookupService {
                 line: self.lines.of(group),
             },
             members,
+            retention: self.later_retention(),
         };
         self.record(record).ok()?;
         self.partitions.cursor += 1;

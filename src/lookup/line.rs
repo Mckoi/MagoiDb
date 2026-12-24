@@ -15,7 +15,9 @@
 //!
 //! A new line is journaled, and then sent to the primary of each partition of the group.
 //! The primary adds it to the partition's log. It is sent again every `retry_interval`
-//! until the primary answers that a committed entry holds it.
+//! until the primary answers that a committed entry holds it. A partition's new *cut*, the
+//! oldest version it keeps, goes to its primary in the same message (see
+//! [`retention`](super::retention)).
 
 use std::collections::BTreeMap;
 
@@ -31,8 +33,9 @@ pub(super) struct Lines {
     lines: BTreeMap<u32, (u64, Time)>,
     /// When a line is next picked. `None` until the first tick.
     next_pick: Option<Time>,
-    /// The line each partition's log holds in a committed entry, as its primary last said.
-    held: BTreeMap<u64, u64>,
+    /// The line and the cut that each partition's log holds in a committed entry, as its
+    /// primary last said.
+    held: BTreeMap<u64, (u64, u64)>,
     last_sent: Option<Time>,
 }
 
@@ -44,6 +47,12 @@ impl Lines {
 
     pub(super) fn replay(&mut self, group: u32, line: u64, at: Time) {
         self.lines.insert(group, (line, at));
+    }
+
+    /// The line and the cut that the partition's log holds in a committed entry, as far as is
+    /// known.
+    pub(super) fn held(&self, partition_id: u64) -> (u64, u64) {
+        self.held.get(&partition_id).copied().unwrap_or_default()
     }
 
     /// When the next line is picked.
@@ -96,12 +105,20 @@ impl LookupService {
         }
     }
 
-    /// Picks new lines when they are due, and sends each partition's primary the line that
-    /// its log does not hold yet.
+    /// Picks new lines when they are due, and sends each partition's primary the line and the
+    /// cut that its log does not hold yet.
     pub(super) fn drive_lines(&mut self, now: Time, out: &mut Outbox) {
-        if self.config.unfinished_for.is_none() {
-            return;
+        if self.config.unfinished_for.is_some() {
+            self.pick_lines_if_due(now);
         }
+        let retry = self.config.retry_interval;
+        if (self.lines.last_sent).is_none_or(|t| now >= t.after(retry)) {
+            self.lines.last_sent = Some(now);
+            self.send_lines(now, out);
+        }
+    }
+
+    fn pick_lines_if_due(&mut self, now: Time) {
         let every = self.config.line_every;
         let due = match self.lines.next_pick {
             Some(due) => due,
@@ -120,11 +137,6 @@ impl LookupService {
         if now >= due {
             self.lines.next_pick = Some(now.after(every));
             self.pick_lines(now);
-        }
-        let retry = self.config.retry_interval;
-        if (self.lines.last_sent).is_none_or(|t| now >= t.after(retry)) {
-            self.lines.last_sent = Some(now);
-            self.send_lines(now, out);
         }
     }
 
@@ -182,13 +194,15 @@ impl LookupService {
         let due: Vec<(NodeId, Message)> = (self.partitions.primaries())
             .filter_map(|(partition_id, group, epoch, primary)| {
                 let line = self.lines.of(group);
-                let held = self.lines.held.get(&partition_id).copied().unwrap_or(0);
+                let cut = self.partitions.cut(partition_id);
+                let held = self.lines.held(partition_id);
                 let message = Message::MoveLine {
                     partition_id,
                     epoch,
                     line,
+                    cut,
                 };
-                (held < line).then_some((primary, message))
+                (held.0 < line || held.1 < cut).then_some((primary, message))
             })
             .collect();
         for (primary, message) in due {
@@ -197,9 +211,9 @@ impl LookupService {
         }
     }
 
-    /// A primary says that a committed entry of the partition's log holds `line`.
-    pub(super) fn on_line_moved(&mut self, partition_id: u64, line: u64) {
+    /// A primary says that a committed entry of the partition's log holds `line` and `cut`.
+    pub(super) fn on_line_moved(&mut self, partition_id: u64, line: u64, cut: u64) {
         let held = self.lines.held.entry(partition_id).or_default();
-        *held = line.max(*held);
+        *held = (line.max(held.0), cut.max(held.1));
     }
 }

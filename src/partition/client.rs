@@ -22,7 +22,8 @@ use crate::block_store::{BlockKey, Written};
 use crate::btree::BTreeError;
 use crate::transport::Endpoint;
 use crate::wire::{
-    CommitRejection, LogEntry, Message, NodeId, Time, TreeCaps, decode_frame, encode_frame,
+    Bounds, CommitRejection, Keep, KeptSnapshot, LogEntry, Message, NodeId, Retention, Time,
+    TreeCaps, decode_frame, encode_frame,
 };
 
 /// The first pause while a partition has no primary: it doubles after each, up to half
@@ -151,8 +152,26 @@ pub enum PartitionError {
     InvalidName,
     /// Caps that make no valid tree.
     InvalidCaps(&'static str),
+    /// The version asked for, or being read, is not kept any more
+    /// ([`Retention`](crate::wire::Retention)). What a transaction reads fails so too if the
+    /// transaction is too old to commit, since what it has written may be gone.
+    Reclaimed,
+    /// A window shorter than the system takes, which is this long.
+    WindowTooShort(Duration),
+    /// A retention's snapshots must be this far apart at least.
+    SnapshotsTooClose(Duration),
     /// No answer in time.
     Unavailable,
+}
+
+/// Entries of a partition's log, and what its last committed entry holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entries {
+    pub entries: Vec<LogEntry>,
+    /// The index of the last committed entry.
+    pub head: u64,
+    /// The oldest version kept.
+    pub cut: u64,
 }
 
 impl fmt::Display for PartitionError {
@@ -163,6 +182,17 @@ impl fmt::Display for PartitionError {
             PartitionError::NoServers => write!(f, "too few partition servers"),
             PartitionError::InvalidName => write!(f, "a name must be 1 to 255 bytes"),
             PartitionError::InvalidCaps(why) => write!(f, "invalid caps: {why}"),
+            PartitionError::Reclaimed => write!(f, "the version is not kept any more"),
+            PartitionError::SnapshotsTooClose(least) => {
+                write!(f, "snapshots must be {} apart at least", Keep::For(*least))
+            }
+            PartitionError::WindowTooShort(least) => {
+                write!(
+                    f,
+                    "versions must be kept for {} at least",
+                    Keep::For(*least)
+                )
+            }
             PartitionError::Unavailable => write!(f, "the partition is unavailable"),
         }
     }
@@ -302,16 +332,30 @@ impl<E: Endpoint> PartitionClient<E> {
 
     /// The partition's head: its last committed entry.
     pub fn head(&mut self, name: &str) -> Result<Head, PartitionError> {
+        Ok(self.head_and_bounds(name)?.0)
+    }
+
+    /// The partition's head, its *line* and its *cut*. The line is a block id. Blocks below
+    /// it may be deleted, so a commit that wrote to one is refused
+    /// ([`Expired`](CommitRejection::Expired)). The cut is the oldest version kept.
+    pub fn head_and_bounds(&mut self, name: &str) -> Result<(Head, Bounds), PartitionError> {
         match self.ask_primary(name, |id| Message::GetHead { partition_id: id })? {
-            Message::Head { index, root, .. } => Ok(Head {
+            Message::Head {
                 index,
-                root: root_of(root),
-            }),
+                root,
+                line,
+                cut,
+                ..
+            } => {
+                let root = root_of(root);
+                Ok((Head { index, root }, Bounds { line, cut }))
+            }
             _ => Err(PartitionError::Unavailable),
         }
     }
 
-    /// The committed entry at `index`, to open an older version of the database.
+    /// The committed entry at `index`, to open an older version of the database. Fails with
+    /// `Reclaimed` if that version is not kept any more, and is no snapshot either.
     pub fn entry(&mut self, name: &str, index: u64) -> Result<Head, PartitionError> {
         let message = |id| Message::GetEntry {
             partition_id: id,
@@ -321,7 +365,8 @@ impl<E: Endpoint> PartitionClient<E> {
     }
 
     /// The version that was the newest at `time`, which is the last committed entry added at
-    /// that time or before. Fails with `NotFound` if there was none.
+    /// that time or before. Fails with `NotFound` if there was none, and with `Reclaimed` if it
+    /// is not kept any more.
     pub fn version_at(&mut self, name: &str, time: Time) -> Result<Head, PartitionError> {
         self.ask_entry(name, |id| Message::GetVersion {
             partition_id: id,
@@ -329,21 +374,120 @@ impl<E: Endpoint> PartitionClient<E> {
         })
     }
 
-    /// The committed entries from the index `from` on, as many as one reply holds, and the
-    /// index of the last committed one.
-    pub fn entries(
+    /// The committed entries from the index `from` on, as many as one reply holds. Entries
+    /// before the cut are given too, though the blocks of their versions may be gone.
+    pub fn entries(&mut self, name: &str, from: u64) -> Result<Entries, PartitionError> {
+        self.some_entries(name, from, u64::MAX)
+    }
+
+    /// The same, but `most` entries at the most.
+    pub fn some_entries(
         &mut self,
         name: &str,
         from: u64,
-    ) -> Result<(Vec<LogEntry>, u64), PartitionError> {
+        most: u64,
+    ) -> Result<Entries, PartitionError> {
         let message = |id| Message::GetEntries {
             partition_id: id,
             from,
+            most,
         };
         match self.ask_primary(name, message)? {
-            Message::Entries { head, entries } => Ok((entries, head)),
+            Message::Entries { head, cut, entries } => Ok(Entries { entries, head, cut }),
             _ => Err(PartitionError::Unavailable),
         }
+    }
+
+    /// Sets how long the partition `name` keeps its old versions, or, with no name, how long
+    /// each partition made later does. Fails with `WindowTooShort` for a window that a
+    /// transaction could outlast, and with `SnapshotsTooClose` for snapshots closer together
+    /// than the lookup service allows.
+    pub fn set_retention(
+        &mut self,
+        name: Option<&str>,
+        retention: Retention,
+    ) -> Result<(), PartitionError> {
+        self.send_retention(name, retention, false)
+    }
+
+    /// Fails as [`set_retention`](Self::set_retention) would, and sets nothing.
+    pub fn check_retention(
+        &mut self,
+        name: Option<&str>,
+        retention: Retention,
+    ) -> Result<(), PartitionError> {
+        self.send_retention(name, retention, true)
+    }
+
+    fn send_retention(
+        &mut self,
+        name: Option<&str>,
+        retention: Retention,
+        only_check: bool,
+    ) -> Result<(), PartitionError> {
+        self.ask_retention(name, |name| Message::SetRetention {
+            name,
+            retention,
+            only_check,
+        })?;
+        Ok(())
+    }
+
+    /// How long the partition `name` keeps its old versions, or each partition made later.
+    pub fn retention(&mut self, name: Option<&str>) -> Result<Retention, PartitionError> {
+        self.ask_retention(name, |name| Message::GetRetention { name })
+    }
+
+    fn ask_retention(
+        &mut self,
+        name: Option<&str>,
+        message: impl FnOnce(Option<String>) -> Message,
+    ) -> Result<Retention, PartitionError> {
+        if name.is_some_and(|name| !valid_name(name)) {
+            return Err(PartitionError::InvalidName);
+        }
+        let message = message(name.map(str::to_string));
+        match self.call(self.lookup, &message) {
+            Some(Message::RetentionIs { retention }) => Ok(retention),
+            Some(Message::NotFound) => Err(PartitionError::NotFound),
+            Some(Message::RetentionTooShort { least }) => {
+                let least = Duration::from_millis(least);
+                Err(PartitionError::WindowTooShort(least))
+            }
+            Some(Message::SnapshotsTooClose { least }) => {
+                let least = Duration::from_millis(least);
+                Err(PartitionError::SnapshotsTooClose(least))
+            }
+            _ => Err(PartitionError::Unavailable),
+        }
+    }
+
+    /// The versions of the partition `name` that are kept as snapshots, in order, and the last
+    /// cut that was taken for it. They are complete up to that cut, which the partition's log
+    /// may not hold yet.
+    pub fn snapshots(&mut self, name: &str) -> Result<(u64, Vec<KeptSnapshot>), PartitionError> {
+        if !valid_name(name) {
+            return Err(PartitionError::InvalidName);
+        }
+        let name = name.to_string();
+        match self.call(self.lookup, &Message::GetSnapshots { name }) {
+            Some(Message::SnapshotsAre { cut, snapshots }) => Ok((cut, snapshots)),
+            Some(Message::NotFound) => Err(PartitionError::NotFound),
+            _ => Err(PartitionError::Unavailable),
+        }
+    }
+
+    /// Whether the version `head` of the partition `name` is not kept any more. One before the
+    /// cut is still kept if a snapshot has its root, whatever the index it was read by: an
+    /// entry can repeat the root of the one before it.
+    pub(crate) fn is_reclaimed(&mut self, name: &str, head: Head) -> Result<bool, PartitionError> {
+        let (_, bounds) = self.head_and_bounds(name)?;
+        Ok(head.index < bounds.cut && !self.is_snapshot(name, head.root)?)
+    }
+
+    fn is_snapshot(&mut self, name: &str, root: Option<BlockKey>) -> Result<bool, PartitionError> {
+        let root = root.map(|key| key.as_u128());
+        Ok(self.snapshots(name)?.1.iter().any(|s| s.root == root))
     }
 
     fn ask_entry(
@@ -357,6 +501,13 @@ impl<E: Endpoint> PartitionClient<E> {
                 root: root_of(root),
             }),
             Message::NotFound => Err(PartitionError::NotFound),
+            Message::Reclaimed { index, root } => {
+                let root = root_of(root);
+                match self.is_snapshot(name, root)? {
+                    true => Ok(Head { index, root }),
+                    false => Err(PartitionError::Reclaimed),
+                }
+            }
             _ => Err(PartitionError::Unavailable),
         }
     }
@@ -365,7 +516,8 @@ impl<E: Endpoint> PartitionClient<E> {
     /// root may be a merged one, not `root`: the caller continues from it.
     ///
     /// `written` says what the block client wrote for the commit since its work began. The
-    /// primary refuses the commit if that was for another group than the partition's.
+    /// primary refuses the commit if that was for another group than the partition's, or to
+    /// a block below the partition's line.
     ///
     /// A `root` equal to the base's is answered at once with the base.
     pub fn commit(

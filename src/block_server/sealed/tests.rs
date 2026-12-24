@@ -235,3 +235,50 @@ fn damage_is_detected() {
     assert!(SealedBlock::open(&path, 8).is_err());
     assert!(SealedBlock::open(&path, 7).is_ok());
 }
+
+/// Random files rewritten with random ids of theirs: the new file is the one that a build
+/// of only those allocations writes, byte for byte.
+#[test]
+fn a_rewrite_writes_the_file_a_build_of_what_is_kept_would() {
+    use crate::wire::runs::runs_from_ids;
+    let dir = TempDir::new("sealed_rewrite");
+    let at = |name: &str| dir.path().join(name);
+    for seed in 0..40 {
+        let mut rng = Rng::new(seed);
+        let all = sample(1 + rng.below(60) as usize, 90, seed);
+        let block = build(&dir, &all, 128);
+        let odds = 1 + rng.below(4);
+        let mut kept = all.clone();
+        kept.retain(|_| rng.one_in(odds));
+        if kept.is_empty() {
+            kept.push(all[0].clone());
+        }
+        let keep = runs_from_ids(kept.iter().map(|(id, _)| *id));
+        let version = (block.length(), block.checksum());
+        let from = at("block.sealed");
+        let run = |keep: &[Run], version| {
+            rewrite(&from, &at("new"), 7, version, keep, 128, false).unwrap()
+        };
+        let Rewrite::Written(written) = run(&keep, version) else {
+            panic!("seed {seed}");
+        };
+        assert_eq!(written, write(&at("built"), 7, &kept, 128, false).unwrap());
+        assert_eq!(
+            std::fs::read(at("new")).unwrap(),
+            std::fs::read(at("built")).unwrap()
+        );
+
+        // Ids that the file does not hold are named, and nothing is written.
+        std::fs::remove_file(at("new")).unwrap();
+        let absent = [(1 << 32) | 1000, (9 << 32) | 1, (9 << 32) | 2];
+        let mut ids: Vec<u64> = kept.iter().map(|(id, _)| *id).chain(absent).collect();
+        ids.sort_unstable();
+        match run(&runs_from_ids(ids), version) {
+            Rewrite::Missing(ids) => assert_eq!(ids, absent, "seed {seed}"),
+            other => panic!("seed {seed}: {other:?}"),
+        }
+        let another = (version.0, version.1 ^ 1);
+        assert!(matches!(run(&keep, another), Rewrite::Damaged));
+        assert!(!at("new").exists());
+    }
+}

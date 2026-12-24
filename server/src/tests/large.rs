@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::time::Duration;
 
-use super::support::{Served, code, config, failure, one, serve, serve_with, until};
+use super::support::{Served, code, config, failure, one, serve, serve_with, system, until};
 use crate::client::{Client, Rows};
 use crate::protocol::{Answer, Code, Execute, Part, Request, Value};
 use crate::uploads::Uploads;
@@ -490,4 +490,47 @@ fn a_reference_gives_parts_of_its_value() {
         code(client.read(tx, id, 0, 5)),
         (Code::NoTransaction, false)
     );
+}
+
+/// An upload grows too old while a transaction that stored it is open: the commit is
+/// refused, and worth another attempt. In that attempt the statement is refused, the
+/// transaction goes on without it, and the bytes uploaded again are stored.
+#[test]
+fn an_upload_that_is_too_old_has_to_be_sent_again() {
+    let dir = serve("uploads_expired").stop();
+    let mut system = system();
+    let second = Duration::from_secs(1);
+    system.lookup.max_open_age = second;
+    system.reclaim.unfinished_for = second;
+    system.reclaim.sweep_every = second / 4;
+    let served = Served::again(dir, system, config());
+    let mut client = files(&served);
+    let (old, _) = client.upload("shop", &mut pattern(100_000)).unwrap();
+    let tx = client.begin("shop").unwrap();
+    client.execute(tx, insert(1, Value::Upload(old))).unwrap();
+
+    // Once a transaction begun now is refused the upload, the first one's commit is too old.
+    let mut refused = None;
+    until("the upload is too old", || {
+        let tx = client.begin("shop").unwrap();
+        let result = client.execute(tx, insert(2, Value::Upload(old)));
+        client.rollback(tx).unwrap();
+        refused = result.is_err().then(|| failure(result));
+        refused.is_some()
+    });
+    let refused = refused.expect("a failure");
+    assert_eq!(refused.code, Code::UploadExpired);
+    assert!(!refused.retry && !refused.ended, "{refused}");
+    let late = failure(client.commit(tx));
+    assert_eq!(late.code, Code::Expired);
+    assert!(late.retry && late.ended, "{late}");
+
+    let tx = client.begin("shop").unwrap();
+    let again = client.execute(tx, insert(1, Value::Upload(old)));
+    assert_eq!(failure(again).code, Code::UploadExpired);
+    let (new, _) = client.upload("shop", &mut pattern(100_000)).unwrap();
+    client.execute(tx, insert(1, Value::Upload(new))).unwrap();
+    client.commit(tx).unwrap();
+    let count = served.value("SELECT count(*) FROM files WHERE length(data) = 100000");
+    assert_eq!(count, Value::Integer(1));
 }

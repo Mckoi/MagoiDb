@@ -16,6 +16,10 @@
 //!   flushes          a B-tree flushed with writes in flight together, and one at a time
 //!   tables           the table model's calls at 10k, 100k and 1M rows (not in `all`)
 //!   tables-writers   several writers on one table, merged (not in `all`)
+//!   clearing         writers and readers on one table while the space of unused blocks is
+//!                    given back (not in `all`)
+//!   history          the sweeper's daily pass over months of history, which pass in minutes
+//!                    (not in `all`)
 //!   catch-up-reads   the reads of an index's catch-up, at 1M rows (not in `all`)
 //!   index-build      an index built alone and beside a writer (not in `all`)
 //!   sql-costs        the SQL planner's reads in rows walked, at 100k and 1M rows
@@ -53,6 +57,16 @@
 //!                       (off by default, as in the library)
 //!   --sweep S           runs a sweeper that looks for new versions every S seconds (off by
 //!                       default); commits says how far behind it was
+//!   --clear C[,C...]    clearing: the settings to run, each off, report or a percentage
+//!                       (default report,25)
+//!   --unfinished S      clearing: seconds before a block may be cleared (default 10)
+//!   --rewrite-rate BYTES  clearing: bytes a second each block server writes again
+//!                       (default 16 MiB)
+//!   --days N            history: the days before a window is set (default 90)
+//!   --keep-days N       history: the window in days (default 30)
+//!   --snapshots RULE    history: the snapshots kept with the window, such as 1d:180d:10
+//!                       (default none)
+//!   --more-days N       history: the days after the window is set (default 3)
 //!   --open-pool N       open blocks the lookup service hands out in turn (default 2)
 //!   --servers N         N block servers with N copies of each block, and N partition
 //!                       servers with N members for each partition (default 3; at 1,
@@ -61,8 +75,10 @@
 
 mod build;
 mod catch_up;
+mod clearing;
 mod clients;
 mod cluster;
+mod history;
 mod options;
 mod probe;
 mod report;
@@ -103,6 +119,8 @@ Scenarios:
   flushes               B-tree flushes with concurrent and sequential writes
   tables                Table model calls at 10k, 100k, and 1M rows
   tables-writers        Concurrent merged writers on one table
+  clearing              Writers and readers while unused space is given back
+  history               Daily pass over old versions on a history of months
   catch-up-reads        Index catch-up reads at 1M rows
   index-build           Index build alone and with a concurrent writer
   sql-costs             SQL planner read costs at 100k and 1M rows
@@ -127,6 +145,13 @@ Options:
   --sync-thread         Run service syncs on a dedicated thread
   --sweep S             Run a sweeper, looking for new versions every S seconds
                         (default: no sweeper); commits reports how far behind it was
+  --clear C[,C...]      clearing: off, report or a percentage (default: report,25)
+  --unfinished S        clearing: seconds before a block may be cleared (default: 10)
+  --rewrite-rate BYTES  clearing: rewrite rate of each block server (default: 16 MiB)
+  --days N              history: days before a window is set (default: 90)
+  --keep-days N         history: the window in days (default: 30)
+  --snapshots RULE      history: snapshots kept as well, such as 1d:180d:10 (default: none)
+  --more-days N         history: days after the window is set (default: 3)
   --servers N           Server count and replication factor (default: 3)
   --open-pool N         Open blocks rotated by lookup service (default: 2)
   -h, --help            Show this help"

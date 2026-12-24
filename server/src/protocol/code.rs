@@ -41,6 +41,11 @@ codes! {
     BadName = 205,
     /// A change that would leave no enabled administrator. Nothing was changed.
     LastAdministrator = 206,
+    /// `Retention`: old versions kept for less time than a transaction may take. Nothing was
+    /// changed.
+    WindowTooShort = 207,
+    /// `Retention`: snapshots closer together than the server allows. Nothing was changed.
+    SnapshotsTooClose = 208,
 
     // 3xx: the statement.
     Parse = 300,
@@ -79,6 +84,10 @@ codes! {
     BadUpload = 338,
     /// A value too long for an index.
     ValueTooLong = 339,
+    /// An upload too old to be stored. Its bytes have to be uploaded again.
+    UploadExpired = 340,
+    /// The transaction's version of the database is not kept any more.
+    Reclaimed = 341,
 
     // 4xx: the commit.
     Conflict = 400,
@@ -90,6 +99,8 @@ codes! {
     CommitFailed = 404,
     /// A `Commit` only if no statement failed: one did, and all was rolled back.
     StatementFailed = 405,
+    /// The transaction, or an upload it stored, wrote its data too long ago.
+    Expired = 406,
 
     // 5xx: limits.
     Cancelled = 500,

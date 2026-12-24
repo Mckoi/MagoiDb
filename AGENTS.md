@@ -57,7 +57,7 @@ The root `Cargo.toml` lists both members as `default-members`, so `cargo test` a
 
 ```bash
 cargo run --release -- all          # the load tool: every scenario on a real cluster (--help lists them)
-cargo run --release --bin admin -- shape DIR   # a system's shape; also: reshape SOURCE TARGET --servers N
+cargo run --release --bin admin -- shape DIR   # a system's shape; also: space DIR, retention DIR, and reshape SOURCE TARGET --servers N
 cargo run --release --bin sql -- DIR "SELECT ..."   # SQL on the system in DIR, made if new; EXPLAIN shows a plan; with no statement, a shell (\help)
 cargo test                          # all tests (unit tests and doc tests)
 cargo test -p magoidb sqltest            # the SQL test files (SQLTEST=<text> narrows, SQLTEST_BLESS=1 blesses)
@@ -89,7 +89,7 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/btree.md`: Record B*-tree (`src/btree.rs`, `docs/btree-plan.md`)
 - `.claude/rules/block-services.md`: Block services (`wire`, `transport`, `service`, `host`, `block_server`, `lookup`, `block_store/cluster.rs`, `test_support`, `cluster_tests`; `docs/block-services-plan.md`)
 - `.claude/rules/partition.md`: Partition service (`src/partition.rs`, `docs/partition-service-plan.md`)
-- `.claude/rules/reclaim.md`: The sweeper, which finds the space no version uses (`src/reclaim.rs`, `docs/reclaim-space-plan.md`)
+- `.claude/rules/reclaim.md`: The sweeper, which gives back the space no version uses, and drops old versions where a retention says so (`src/reclaim.rs`, `docs/reclaim-space-plan.md`)
 - `.claude/rules/engine.md`: Client API, the tree transaction, shapes and the reshape (`src/engine.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operators/operations.md`)
 - `.claude/rules/model.md`: Data models (`src/model.rs`, `docs/data-model-plan.md`)
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
@@ -102,12 +102,10 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/js-client.md`: The JavaScript library, a package of its own (`clients/js/`, `docs/js-client-plan.md`), which none of the cargo commands build: its vectors' test fails until a change to a message reaches it
 - `.claude/rules/client-guide.md`: The client guide (`docs/client/`): what it leaves out, which of its files a change updates, how a snippet is checked, and five behaviours the runs showed (loaded with any file under `src/`)
 
-Five rules from those files hold everywhere: the block store has no update operation, by design (a layer changes data by writing a new block and repointing its references to the new key; don't add `update` or in-place mutation); the B-tree never calls `free` (every flushed root stays readable); services never block, never read a clock and keep multi-message work as state, timed out in `tick`; a module names only modules below it (application → `sql` → `model` → `collections` → `engine` → `reclaim` → `partition` → `btree`), so nothing below a model checks a key or runs a transaction again; and a change to a public call, an error, a limit or a default that the client guide (`docs/client/`) describes updates the guide in the same piece of work.
+Five rules from those files hold everywhere: the block store has no update operation, by design (a layer changes data by writing a new block and repointing its references to the new key; don't add `update` or in-place mutation); the B-tree never calls `free` (only the sweeper has blocks deleted, once no kept version uses them; by default every committed version is kept); services never block, never read a clock and keep multi-message work as state, timed out in `tick`; a module names only modules below it (application → `sql` → `model` → `collections` → `engine` → `reclaim` → `partition` → `btree`), so nothing below a model checks a key or runs a transaction again; and a change to a public call, an error, a limit or a default that the client guide (`docs/client/`) describes updates the guide in the same piece of work.
 
 ### Plans not built yet
 
-- `docs/reclaim-space-plan.md` deletes blocks that no kept version of a partition uses. Steps 1 and 2 of its 8 steps are built: the sweeper reports what space is unused, and nothing is deleted yet. Two of the rules above hold until its steps 5 and 6 are built: the B-tree never calls `free`, and every flushed root stays readable.
-
-Every other `*-plan.md` file in `docs/` is built, except for one part: the block cache of `docs/service-throughput-plan.md`.
+None. Every `*-plan.md` file in `docs/` is built, except for one part: the block cache of `docs/service-throughput-plan.md`.
 
 When a plan is finished, remove it from this list and add a short entry to `docs/plan-history.md`. Do not describe built plans here, because this file is loaded into every session.

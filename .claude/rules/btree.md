@@ -52,7 +52,8 @@ All of these plans are built. The Implementation notes of each say where the cod
 
 - **Edits are lazy.** They change only the working tree. `flush` balances the tree and writes it. A partial flush may write early, but only a full flush has to leave a valid stored tree.
 - Under memory pressure, leaves are written before branches.
-- **The tree never calls `free`.** Every flushed root stays readable, and snapshots depend on that.
+- **The tree never calls `free`.** A committed root stays readable for as long as its version is kept, and snapshots
+  depend on that. Only the sweeper has blocks deleted (`.claude/rules/reclaim.md`).
 - A forward shift stores no zeros. It adds a hole.
 - A record that shrinks to 0 bytes is gone, so a missing record and an empty one are the same.
 - An offset past the record's end is an error, `OutOfBounds`.
@@ -106,7 +107,7 @@ All of these plans are built. The Implementation notes of each say where the cod
 - The budget is a target and not a limit. A partial flush starts above the budget and stops at half of it. It cannot write the root, or a branch that has children in memory, so memory can stay above the target until the next flush.
 - If a partial flush cannot reach its target, it is not run again until memory has grown by a quarter of the budget. Otherwise each edit would scan the whole working tree for nothing.
 - A branch over its limit in memory is split evenly, into parts that are each a legal block. An uneven split leaves a part that is too large for one block and too small for two, and it could never be written early.
-- A block that was written early, and changed again before the flush, belongs to no version. It is not freed.
+- A block that was written early, and changed again before the flush, belongs to no version. The tree does not free it. The sweeper clears it later, and also the blocks of a flush that was never committed.
 
 ## Tests
 

@@ -598,7 +598,9 @@ fn a_drop_stops_a_copy_under_way_and_removes_its_file() {
     let read = deliver(&mut b, 0, 10, fetch, 0).pop().expect("a read");
     let fetch_file = copy_file(&dir.sub("server"), 9);
     assert!(fetch_file.exists());
-    assert!(deliver(&mut b, 0, 11, Message::Drop { block_id: 9 }, 1).is_empty());
+    let out = deliver(&mut b, 0, 11, Message::Drop { block_id: 9 }, 1);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].message, Message::Dropped { block_id: 9 });
     assert!(!fetch_file.exists());
     // A piece that arrives afterwards is not written anywhere.
     let piece = Message::SealedPiece {

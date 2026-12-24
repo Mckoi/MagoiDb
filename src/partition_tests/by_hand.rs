@@ -318,6 +318,27 @@ impl Net {
     fn log(&self, i: usize, partition_id: u64) -> Vec<LogEntry> {
         self.server(i).log_entries(partition_id).unwrap()
     }
+
+    /// The lookup service asks the primary `to` for the line `line`.
+    fn ask_line(&mut self, to: NodeId, partition_id: u64, epoch: u64, line: u64) {
+        self.ask_bounds(to, partition_id, epoch, (line, 0));
+    }
+
+    /// The lookup service asks the primary `to` for a line and a cut.
+    fn ask_bounds(&mut self, to: NodeId, partition_id: u64, epoch: u64, bounds: (u64, u64)) {
+        let (line, cut) = bounds;
+        let out = Outgoing {
+            to,
+            request_id: 5,
+            message: Message::MoveLine {
+                partition_id,
+                epoch,
+                line,
+                cut,
+            },
+        };
+        self.push(NodeId::LOOKUP, vec![out]);
+    }
 }
 
 /// A commit with id `n` of client 7, proposing root `root` on the entry `base`.
@@ -371,7 +392,9 @@ fn an_entry_is_committed_with_one_replica_down_and_not_with_two() {
         [Message::Head {
             epoch: 1,
             index: 2,
-            root: Some(77)
+            root: Some(77),
+            line: 0,
+            cut: 0,
         }]
     );
 
@@ -1731,24 +1754,15 @@ fn a_commit_for_another_group_is_refused() {
 }
 
 /// The lookup service asks for a line. The entry that moves it waits for the commit being
-/// evaluated, goes ahead of the queued ones, and repeats the root. The service is answered
-/// once the entry is committed. Later entries repeat the line, a new primary's included.
+/// evaluated, goes ahead of the queued ones, and repeats the root. Each answer to the service
+/// gives the line of the last committed entry. Later entries repeat the line, a new primary's
+/// included.
 #[test]
 fn a_line_is_added_between_commits_and_kept() {
     let mut net = Net::new("line_entry", 3, sim_partition_config());
     let pid = net.create();
     let ask = |net: &mut Net, to: NodeId, epoch: u64, line: u64| {
-        let message = Message::MoveLine {
-            partition_id: pid,
-            epoch,
-            line,
-        };
-        let out = Outgoing {
-            to,
-            request_id: 5,
-            message,
-        };
-        net.push(NodeId::LOOKUP, vec![out]);
+        net.ask_line(to, pid, epoch, line);
     };
     let is_answer = |m: &Message| matches!(m, Message::LineMoved { .. });
     let answers = |net: &mut Net| -> Vec<Message> {
@@ -1756,6 +1770,11 @@ fn a_line_is_added_between_commits_and_kept() {
         net.queue = rest;
         let found: Vec<Sent> = found;
         found.into_iter().map(|s| s.out.message).collect()
+    };
+    let moved = |line| Message::LineMoved {
+        partition_id: pid,
+        line,
+        cut: 0,
     };
     let lines = |net: &Net, i: usize| -> Vec<(u64, Option<u128>)> {
         net.log(i, pid).iter().map(|e| (e.line, e.root)).collect()
@@ -1774,7 +1793,7 @@ fn a_line_is_added_between_commits_and_kept() {
     assert_eq!(lines(&net, 0), [(0, None), (0, Some(77))]);
     net.deliver(|_, _, m| !is_answer(m));
     assert_eq!(net.replies(c1).len(), 1);
-    assert_eq!(answers(&mut net), []);
+    assert_eq!(answers(&mut net), [moved(0)]);
     let log = [(0, None), (0, Some(77)), (40, Some(77))];
     assert_eq!(lines(&net, 0)[..3], log);
     net.run(500);
@@ -1785,27 +1804,21 @@ fn a_line_is_added_between_commits_and_kept() {
     for line in [40, 12] {
         ask(&mut net, p(0), 1, line);
         net.deliver(|_, _, m| !is_answer(m));
-        let line = 40;
-        assert_eq!(
-            answers(&mut net),
-            [Message::LineMoved {
-                partition_id: pid,
-                line
-            }]
-        );
+        assert_eq!(answers(&mut net), [moved(40)]);
     }
     // Another epoch's request is not for this primary.
     ask(&mut net, p(0), 2, 90);
     net.deliver(|_, _, m| !is_answer(m));
     assert_eq!((answers(&mut net), net.log(0, pid).len()), (vec![], length));
 
-    // A higher line whose entry reaches no replica is not answered.
-    for _ in 0..2 {
-        ask(&mut net, p(0), 1, 50);
+    // A higher line whose entry reaches no replica. The answers give the one before, and so
+    // does an answer to one that is higher still.
+    for line in [50, 50, 60] {
+        ask(&mut net, p(0), 1, line);
         net.deliver(held);
     }
     assert_eq!(net.log(0, pid).len(), length + 1);
-    assert_eq!(answers(&mut net), []);
+    assert_eq!(answers(&mut net), [moved(40), moved(40), moved(40)]);
 
     // The primary stops, and the next one's entries have the committed line.
     net.lose(|_, to, _| to == p(1) || to == p(2));
@@ -1817,4 +1830,415 @@ fn a_line_is_added_between_commits_and_kept() {
     assert_eq!(log.last().unwrap().line, 40);
     assert!(log.is_sorted_by_key(|e| e.line));
     assert_eq!(net.log(2, pid), log);
+}
+
+/// `message`, a commit, with `block` as the oldest block it wrote to.
+fn from_block(message: Message, block: u64) -> Message {
+    match message {
+        Message::Commit {
+            partition_id,
+            epoch,
+            commit_id,
+            base_index,
+            base_root,
+            root,
+            group,
+            ..
+        } => Message::Commit {
+            partition_id,
+            epoch,
+            commit_id,
+            base_index,
+            base_root,
+            root,
+            group,
+            oldest: Some(block),
+        },
+        other => panic!("not a commit: {other:?}"),
+    }
+}
+
+/// The line is the first block that is safe. A commit whose oldest block is below it is
+/// refused for good, and adds nothing. The head gives the line to clients.
+#[test]
+fn a_commit_from_below_the_line_is_refused() {
+    let mut net = Net::new("commit_expired", 3, sim_partition_config());
+    let pid = net.create();
+    net.ask_line(p(0), pid, 1, 40);
+    net.run(200);
+    let base = (2, None);
+    for (n, block) in [(1, 0), (2, 39)] {
+        let message = from_block(commit(pid, 1, n, base, 77), block);
+        let reply = answer(&mut net, p(0), message, 200);
+        assert_eq!(rejected(&reply), Some(CommitRejection::Expired));
+        assert_eq!(net.log(0, pid).len(), 2);
+    }
+    assert!(!CommitRejection::Expired.is_retryable());
+    let kept = from_block(commit(pid, 1, 3, base, 77), 40);
+    assert_eq!(committed(answer(&mut net, p(0), kept, 200)).0, 3);
+    // A commit that wrote nothing, such as one of an empty tree, has no oldest block.
+    let nothing = commit_of(pid, 1, (7, 4), (3, Some(77)), None);
+    assert_eq!(committed(answer(&mut net, p(0), nothing, 200)), (4, None));
+    let head = Message::GetHead { partition_id: pid };
+    let reply = answer(&mut net, p(0), head, 200);
+    assert!(matches!(reply, Message::Head { line: 40, .. }));
+
+    // It is refused as it arrives, and does not wait for the commit being evaluated.
+    net.hung_workers = true;
+    net.send(p(0), from_block(commit(pid, 1, 5, (4, None), 78), 40));
+    let late = net.send(
+        p(0),
+        from_block(commit_of(pid, 1, (8, 1), (4, None), None), 39),
+    );
+    net.deliver(|_, to, _| to == p(0) || to == CLIENT);
+    let replies: Vec<_> = net.replies(late).iter().map(rejected).collect();
+    assert_eq!(replies, [Some(CommitRejection::Expired)]);
+}
+
+/// The line moves after commits have arrived. The one being evaluated was checked against
+/// the old line and is added before the new one. One that is queued is checked again once
+/// the line has moved, and so is one that arrives before the line's entry is committed.
+#[test]
+fn a_line_that_moves_while_a_commit_waits_refuses_it() {
+    let mut net = Net::new("line_while_waiting", 3, sim_partition_config());
+    let pid = net.create();
+    let c1 = net.send(p(0), from_block(commit(pid, 1, 1, (1, None), 77), 30));
+    let c2 = net.send(p(0), from_block(commit(pid, 1, 2, (1, None), 78), 30));
+    net.deliver(|_, to, _| to == p(0));
+    net.ask_line(p(0), pid, 1, 40);
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    // The first commit's entry is committed. The line's is added, and reaches no replica.
+    let line_held = |_: NodeId, to: NodeId, m: &Message| {
+        let line = |e: &LogEntry| e.line == 40;
+        let holds = matches!(m, Message::Append { entries, .. } if entries.iter().any(line));
+        !((to == p(1) || to == p(2)) && holds)
+    };
+    net.deliver(line_held);
+    assert_eq!(net.log(0, pid).last().unwrap().line, 40);
+    assert_eq!(net.replies(c1).len(), 1);
+    let c3 = net.send(
+        p(0),
+        from_block(commit_of(pid, 1, (8, 1), (2, Some(77)), None), 39),
+    );
+    net.deliver(line_held);
+    assert_eq!((net.replies(c2), net.replies(c3)), (vec![], vec![]));
+    net.run(300);
+    committed(net.replies(c1).pop().unwrap());
+    for id in [c2, c3] {
+        let replies: Vec<_> = net.replies(id).iter().map(rejected).collect();
+        assert_eq!(replies, [Some(CommitRejection::Expired)]);
+    }
+    assert_eq!(net.log(0, pid).len(), 3);
+}
+
+/// A commit that was added before the line moved is answered `Committed` when it is sent
+/// again, however far the line has moved since. A new primary answers it so too.
+#[test]
+fn a_commit_that_was_added_is_never_expired() {
+    let mut net = Net::new("added_not_expired", 3, sim_partition_config());
+    let pid = net.create();
+    let sent = |epoch: u64| from_block(commit(pid, epoch, 1, (1, None), 77), 30);
+    let entry = committed(answer(&mut net, p(0), sent(1), 200));
+    net.ask_line(p(0), pid, 1, 40);
+    net.run(200);
+    assert_eq!(net.log(0, pid).last().unwrap().line, 40);
+    assert_eq!(committed(answer(&mut net, p(0), sent(1), 200)), entry);
+
+    net.stop(0);
+    net.run(3000);
+    let (_, epoch, primary) = net.locate();
+    let primary = primary.expect("a primary");
+    assert_ne!(primary, p(0));
+    assert_eq!(
+        committed(answer(&mut net, primary, sent(epoch), 200)),
+        entry
+    );
+}
+
+/// The primary stops just after the line's entry is committed. The next primary refuses a
+/// commit from below that line, though the lookup service has not asked it for any: the
+/// line comes from the log.
+#[test]
+fn a_new_primary_keeps_to_the_line_in_its_log() {
+    let mut net = Net::new("line_then_primary", 3, sim_partition_config());
+    let pid = net.create();
+    net.ask_line(p(0), pid, 1, 40);
+    net.deliver_all();
+    net.stop(0);
+    net.run(3000);
+    let (_, epoch, primary) = net.locate();
+    let primary = primary.expect("a primary");
+    assert_ne!(primary, p(0));
+    let old = from_block(commit(pid, epoch, 1, (2, None), 77), 39);
+    let reply = answer(&mut net, primary, old, 200);
+    assert_eq!(rejected(&reply), Some(CommitRejection::Expired));
+}
+
+/// The primary stops just before the line's entry leaves it, with a commit from below the
+/// line in the log of one replica and not yet committed. The next primary commits that
+/// commit. It takes the line only after that, so everything before the line's entry was
+/// added before the clean-up looks at the partition.
+#[test]
+fn an_entry_a_new_primary_commits_comes_before_the_line() {
+    let mut net = Net::new("primary_then_line", 3, sim_partition_config());
+    let pid = net.create();
+    let sent = |epoch: u64| from_block(commit(pid, epoch, 1, (1, None), 77), 30);
+    let first = net.send(p(0), sent(1));
+    // It reaches P1's log, and P1's answer is lost.
+    net.deliver(|from, to, m| {
+        to != p(2) && !(from == p(1) && matches!(m, Message::Appended { .. }))
+    });
+    net.lose(|_, _, _| true);
+    assert_eq!(net.log(1, pid).last().unwrap().root, Some(77));
+    assert!(net.replies(first).is_empty());
+    net.ask_line(p(0), pid, 1, 40);
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    net.stop(0);
+
+    // P1 is chosen. Asked for the line before it is ready, it does nothing.
+    let lost =
+        |_: NodeId, to: NodeId, m: &Message| to == p(2) && matches!(m, Message::Append { .. });
+    net.run_losing(3000, lost);
+    let (_, epoch, primary) = net.locate();
+    assert_eq!(primary, Some(p(1)));
+    net.ask_line(p(1), pid, epoch, 40);
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(1));
+    assert_eq!(net.log(1, pid).last().unwrap().line, 0);
+    net.run(500);
+    net.ask_line(p(1), pid, epoch, 40);
+    net.run(500);
+    let log: Vec<_> = (net.log(1, pid).iter()).map(|e| (e.root, e.line)).collect();
+    assert_eq!(log[1..], [(Some(77), 0), (Some(77), 0), (Some(77), 40)]);
+    // Its client learns that it was added.
+    let again = answer(&mut net, p(1), sent(epoch), 200);
+    assert_eq!(committed(again), (2, Some(77)));
+    let next = from_block(commit(pid, epoch, 2, (2, Some(77)), 78), 30);
+    let reply = answer(&mut net, p(1), next, 200);
+    assert_eq!(rejected(&reply), Some(CommitRejection::Expired));
+}
+
+/// A merged tree names the oldest block that the worker wrote it to. One from below the
+/// line is not added. The client's own blocks are safe, so its commit may be sent again,
+/// and a new merge of it is added.
+#[test]
+fn a_merged_tree_from_below_the_line_is_not_added() {
+    let mut net = Net::new("merged_expired", 3, sim_partition_config());
+    let pid = net.create();
+    net.ask_line(p(0), pid, 1, 40);
+    net.run(200);
+    net.hung_workers = true;
+    let sent = || from_block(commit(pid, 1, 1, (2, None), 77), 41);
+    let mut merged = |oldest: u64| {
+        let id = net.send(p(0), sent());
+        net.deliver(|_, to, _| to == p(0));
+        let is_job = |s: &Sent| matches!(s.out.message, Message::Evaluate { .. });
+        let job = net.queue.iter().position(is_job).expect("a job");
+        let job = net.queue.remove(job);
+        let Message::Evaluate { job: number, .. } = job.out.message else {
+            unreachable!();
+        };
+        let verdict = Message::Verdict {
+            job: number,
+            outcome: Outcome::Merged {
+                root: Some(90),
+                oldest: Some(oldest),
+            },
+        };
+        let out = Outgoing {
+            to: p(0),
+            request_id: number,
+            message: verdict,
+        };
+        net.push(job.out.to, vec![out]);
+        net.run(200);
+        net.replies(id).pop().expect("an answer")
+    };
+    assert_eq!(rejected(&merged(39)), Some(CommitRejection::Unavailable));
+    assert_eq!(committed(merged(40)), (3, Some(90)));
+}
+
+/// Asks the primary `to` for a cut, and lets the entry that holds it be committed.
+fn cut(net: &mut Net, to: NodeId, pid: u64, epoch: u64, cut: u64) {
+    net.ask_bounds(to, pid, epoch, (0, cut));
+    net.run(300);
+}
+
+/// The cut goes into the log as the line does, and every later entry repeats it. The versions
+/// before it are answered `Reclaimed`, by index and by time. The entries themselves are still
+/// given. A cut past the head is not of this log and is left out.
+#[test]
+fn versions_before_the_cut_are_not_given() {
+    let mut net = Net::new("cut_entry", 3, sim_partition_config());
+    let pid = net.create();
+    for (n, base) in [(1, (1, None)), (2, (2, Some(77))), (3, (3, Some(78)))] {
+        let message = commit(pid, 1, n, base, 76 + u128::from(n));
+        committed(answer(&mut net, p(0), message, 200));
+        net.run(1000);
+    }
+    net.ask_bounds(p(0), pid, 1, (40, 3));
+    net.run(300);
+    let last = *net.log(0, pid).last().unwrap();
+    assert_eq!((last.index, last.root), (5, Some(79)));
+    assert_eq!((last.line, last.cut), (40, 3));
+    // A lower one changes nothing, and neither does one that no version has.
+    for bounds in [(0, 2), (0, 9)] {
+        net.ask_bounds(p(0), pid, 1, bounds);
+        net.run(300);
+        assert_eq!(net.log(0, pid).len(), 5);
+    }
+    let after = net.log(0, pid);
+    let entry = |index| Message::GetEntry {
+        partition_id: pid,
+        index,
+    };
+    for index in 0..3 {
+        let root = [None, None, Some(77)][index as usize];
+        let reply = answer(&mut net, p(0), entry(index), 50);
+        assert_eq!(reply, Message::Reclaimed { index, root });
+    }
+    for (index, root) in [(3, 78), (4, 79), (5, 79)] {
+        let root = Some(root);
+        let reply = answer(&mut net, p(0), entry(index), 50);
+        assert_eq!(reply, Message::Entry { index, root });
+    }
+    assert_eq!(answer(&mut net, p(0), entry(6), 50), Message::NotFound);
+    let at = |time| Message::GetVersion {
+        partition_id: pid,
+        time,
+    };
+    let early = answer(&mut net, p(0), at(after[1].time), 50);
+    let (index, root) = (2, Some(77));
+    assert_eq!(early, Message::Reclaimed { index, root });
+    let kept = answer(&mut net, p(0), at(after[2].time), 50);
+    assert!(matches!(kept, Message::Entry { index: 3, .. }));
+    let entries = Message::GetEntries {
+        partition_id: pid,
+        from: 1,
+        most: u64::MAX,
+    };
+    let reply = answer(&mut net, p(0), entries, 50);
+    let (head, cut) = (5, 3);
+    assert_eq!(
+        reply,
+        Message::Entries {
+            head,
+            cut,
+            entries: after
+        }
+    );
+    let head = answer(&mut net, p(0), Message::GetHead { partition_id: pid }, 50);
+    assert!(matches!(
+        head,
+        Message::Head {
+            line: 40,
+            cut: 3,
+            ..
+        }
+    ));
+
+    // A new primary repeats it.
+    net.stop(0);
+    net.run(3000);
+    let (_, _, primary) = net.locate();
+    let i = (0..3).find(|&i| Some(p(i)) == primary).unwrap();
+    assert_eq!(net.log(i, pid).last().unwrap().cut, 3);
+    let reply = answer(&mut net, p(i), entry(2), 50);
+    assert_eq!(reply, Message::Reclaimed { index, root });
+    let two = Message::GetEntries {
+        partition_id: pid,
+        from: 2,
+        most: 2,
+    };
+    let Message::Entries { entries, .. } = answer(&mut net, p(i), two, 50) else {
+        panic!("no entries");
+    };
+    assert_eq!(entries.iter().map(|e| e.index).collect::<Vec<_>>(), [2, 3]);
+}
+
+/// A commit built on a version before the cut is `BaseTooOld`, also at a new primary, which
+/// does not know how long ago the base was replaced. One whose base has the head's root is
+/// added all the same. A commit that was added before is still `Committed`.
+#[test]
+fn a_commit_on_a_version_before_the_cut_is_refused() {
+    let mut net = Net::new("cut_base", 3, sim_partition_config());
+    let pid = net.create();
+    let first = |epoch| commit(pid, epoch, 1, (1, None), 77);
+    let entry = committed(answer(&mut net, p(0), first(1), 200));
+    let second = commit_of(pid, 1, (7, 2), (2, Some(77)), None);
+    committed(answer(&mut net, p(0), second, 200));
+    cut(&mut net, p(0), pid, 1, 3);
+    net.stop(0);
+    net.run(3000);
+    let (_, epoch, primary) = net.locate();
+    let primary = primary.unwrap();
+    let late = commit(pid, epoch, 3, (2, Some(77)), 80);
+    let reply = answer(&mut net, primary, late, 200);
+    assert_eq!(rejected(&reply), Some(CommitRejection::BaseTooOld));
+    // The head is the empty tree again, as the first entry was. The worker is not told of the
+    // versions in between, since they are gone.
+    let same = commit_of(pid, epoch, (7, 4), (1, None), Some(81));
+    net.hung_workers = true;
+    net.send(primary, same.clone());
+    net.deliver(|_, to, _| to == primary);
+    let told: Vec<usize> = (net.queue.iter())
+        .filter_map(|s| match &s.out.message {
+            Message::Evaluate { between, .. } => between.as_ref().map(Vec::len),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [0]);
+    // While that one is evaluated, a late one is refused as it arrives.
+    let late = commit_of(pid, epoch, (8, 1), (2, Some(77)), Some(80));
+    let late = net.send(primary, late);
+    net.deliver(|_, to, _| to == primary || to == CLIENT);
+    let replies: Vec<_> = net.replies(late).iter().map(rejected).collect();
+    assert_eq!(replies, [Some(CommitRejection::BaseTooOld)]);
+    net.hung_workers = false;
+    assert_eq!(committed(answer(&mut net, primary, same, 200)).1, Some(81));
+    assert_eq!(
+        committed(answer(&mut net, primary, first(epoch), 200)),
+        entry
+    );
+}
+
+/// The cut moves past the base of a commit that waits in the queue. The commit is refused
+/// when its turn comes, and is not given to a worker that could not read its base.
+#[test]
+fn a_cut_that_moves_while_a_commit_waits_refuses_it() {
+    let mut net = Net::new("cut_while_waiting", 3, sim_partition_config());
+    let pid = net.create();
+    let c1 = net.send(p(0), commit(pid, 1, 1, (1, None), 77));
+    let c2 = net.send(p(0), commit_of(pid, 1, (8, 1), (1, None), Some(78)));
+    net.deliver(|_, to, _| to == p(0));
+    // Only the first commit's entry can be the cut, and it is not there when this is asked.
+    net.ask_bounds(p(0), pid, 1, (0, 2));
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    net.ask_bounds(p(0), pid, 1, (40, 1));
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    let is_first = |m: &Message| {
+        matches!(
+            m,
+            Message::Evaluate {
+                base_index: 1,
+                job: 1,
+                ..
+            }
+        )
+    };
+    assert!(net.queue.iter().any(|s| is_first(&s.out.message)));
+    let held = |_: NodeId, to: NodeId, m: &Message| {
+        let line = |e: &LogEntry| e.line == 40;
+        let holds = matches!(m, Message::Append { entries, .. } if entries.iter().any(line));
+        !((to == p(1) || to == p(2)) && holds)
+    };
+    // The first commit is added, and the line's entry waits for the replicas. The cut can be
+    // asked for by now.
+    net.deliver(held);
+    assert_eq!(net.replies(c1).len(), 1);
+    net.ask_bounds(p(0), pid, 1, (0, 2));
+    net.deliver(|from, to, _| from == NodeId::LOOKUP && to == p(0));
+    net.run(300);
+    let replies: Vec<_> = net.replies(c2).iter().map(rejected).collect();
+    assert_eq!(replies, [Some(CommitRejection::BaseTooOld)]);
+    assert_eq!(net.log(0, pid).last().unwrap().cut, 2);
 }

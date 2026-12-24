@@ -49,17 +49,28 @@ fn start(dir: &TempDir, system: LocalConfig, config: Config) -> Server {
 /// A server with an administrator, [`ADMIN`], and a database, `shop`, of a table `t` of ids from
 /// 1 to `rows` and of nothing else but `n`, 0.
 pub(super) fn serve_with(name: &str, config: Config, rows: u32) -> Served {
-    serve_by(name, config, rows, None)
+    serve_by(name, system(), config, rows, None)
 }
 
 /// The same of a server that encrypts, its table of 10 rows made through `tls`.
 pub(super) fn serve_with_tls(name: &str, config: Config, tls: Option<Tls>) -> Served {
-    serve_by(name, config, 10, tls)
+    serve_by(name, system(), config, 10, tls)
 }
 
-fn serve_by(name: &str, config: Config, rows: u32, tls: Option<Tls>) -> Served {
+/// The same of a server on a system of the config `system`.
+pub(super) fn serve_on(name: &str, system: LocalConfig, config: Config) -> Served {
+    serve_by(name, system, config, 10, None)
+}
+
+fn serve_by(
+    name: &str,
+    system: LocalConfig,
+    config: Config,
+    rows: u32,
+    tls: Option<Tls>,
+) -> Served {
     let dir = TempDir::new(name);
-    let server = start(&dir, system(), config);
+    let server = start(&dir, system, config);
     let profiles = &server.inner.profiles;
     profiles.put(ADMIN, Some(PASSWORD), true, true).unwrap();
     server.inner.create_database("shop").unwrap();

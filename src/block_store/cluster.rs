@@ -108,7 +108,12 @@ pub struct Written {
 /// `RefCell`. [`free`](BlockStore::free) is not supported.
 pub struct ClusterBlockStore<E: Endpoint> {
     client: RefCell<Client<E>>,
+    is_reclaimed: Option<IsReclaimed>,
 }
+
+/// Finds out whether what is being read is not kept any more. It is given the oldest block
+/// that the work under way has stored anything in.
+type IsReclaimed = Box<dyn Fn(Option<u64>) -> bool + Send>;
 
 impl<E: Endpoint> ClusterBlockStore<E> {
     /// A client that talks to the lookup service at `lookup`. It registers, and so gets
@@ -130,7 +135,19 @@ impl<E: Endpoint> ClusterBlockStore<E> {
                 read_turn: 0,
                 stats: ClientStats::default(),
             }),
+            is_reclaimed: None,
         }
+    }
+
+    /// Gives the store `ask`, or takes it out. The store calls it when a server says that a
+    /// block to be read is not there. If the answer is true, the read fails with
+    /// [`BlockStoreError::Reclaimed`], and otherwise as it would have. So a block that is lost
+    /// is not taken for one that was given back.
+    ///
+    /// Only the reader knows which version it reads, and that is not told by the block. The
+    /// store is where every read passes, whatever handle it came through.
+    pub(crate) fn ask_if_missing(&mut self, ask: Option<IsReclaimed>) {
+        self.is_reclaimed = ask;
     }
 
     pub fn stats(&self) -> ClientStats {
@@ -207,11 +224,20 @@ impl<E: Endpoint> BlockStore for ClusterBlockStore<E> {
     }
 
     fn read(&self, key: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
-        self.client.borrow_mut().read(key)
+        let read = self.client.borrow_mut().read(key);
+        let (err, is_missing) = match read {
+            Ok(bytes) => return Ok(bytes),
+            Err(failed) => failed,
+        };
+        let is_reclaimed = |ask: &IsReclaimed| ask(self.written().oldest);
+        Err(match &self.is_reclaimed {
+            Some(ask) if is_missing && is_reclaimed(ask) => BlockStoreError::Reclaimed(key),
+            _ => err,
+        })
     }
 
-    /// Always fails: a client never frees a block. Only the sweeper is to give space
-    /// back (`docs/reclaim-space-plan.md`).
+    /// Always fails, because a client never frees a block. Only the sweeper gives space back
+    /// ([`reclaim`](crate::reclaim)).
     fn free(&mut self, _key: BlockKey) -> Result<(), BlockStoreError> {
         Err(BlockStoreError::Unsupported)
     }
@@ -774,7 +800,9 @@ impl<E: Endpoint> Client<E> {
             .all(|reply| *reply == Some(Message::Ok))
     }
 
-    fn read(&mut self, key: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
+    /// The block's bytes, or why they cannot be read, and whether some server, or the lookup
+    /// service, said that the block is not there.
+    fn read(&mut self, key: BlockKey) -> Result<Vec<u8>, (BlockStoreError, bool)> {
         let id = AllocId::from_u128(key.as_u128());
         if let Some((bytes, neighbour)) = self.cache.get(id.as_u128()) {
             self.stats.cache_hits += 1;
@@ -783,11 +811,17 @@ impl<E: Endpoint> Client<E> {
         }
         self.stats.cache_misses += 1;
         let mut corrupt = false;
-        let mut all_not_found = false;
+        let (mut any_not_found, mut all_not_found) = (false, false);
         for pass in 0..2 {
             let servers = match self.sets.get(&id.block_id) {
                 Some(servers) if pass == 0 => servers.clone(),
-                _ => self.locate(key)?,
+                _ => match self.locate(key) {
+                    Ok(servers) => servers,
+                    Err(err) => {
+                        let is_missing = matches!(err, BlockStoreError::NotFound(_));
+                        return Err((err, is_missing));
+                    }
+                },
             };
             let start = self.read_turn;
             self.read_turn = self.read_turn.wrapping_add(1);
@@ -836,14 +870,16 @@ impl<E: Endpoint> Client<E> {
                 }
             }
             all_not_found = not_found == servers.len();
+            any_not_found |= not_found > 0;
         }
-        Err(if corrupt {
+        let err = if corrupt {
             BlockStoreError::Corrupt(key)
         } else if all_not_found {
             BlockStoreError::NotFound(key)
         } else {
             BlockStoreError::Unavailable
-        })
+        };
+        Err((err, any_not_found))
     }
 
     /// Checks a chunk of `id`'s block, caches every allocation in it, and returns

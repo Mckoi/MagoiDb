@@ -16,7 +16,9 @@ use super::log::{Log, OLD_PIECE};
 use super::{Commit, Current, PartitionServer, WorkerHost, split_commit_id};
 use crate::lookup::majority;
 use crate::service::Outbox;
-use crate::wire::{CommitRejection, LogEntry, Message, NodeId, PartitionMeta, Time, millis};
+use crate::wire::{
+    Bounds, CommitRejection, LogEntry, Message, NodeId, PartitionMeta, Time, millis,
+};
 
 /// The most entries the searches for commits sent again read in one tick, all of them
 /// together (`docs/commit-log-plan.md`, section 5): a million, some 8 ms from the old
@@ -41,9 +43,9 @@ pub(super) struct Primary {
     pub(super) worker: Option<NodeId>,
     pub(super) queue: VecDeque<Commit>,
     pub(super) current: Option<Current>,
-    /// The line the lookup service has asked for. An entry with it is added before the next
-    /// queued commit is evaluated.
-    pub(super) line: u64,
+    /// The line and the cut the lookup service has asked for. An entry with them is added
+    /// before the next queued commit is evaluated.
+    pub(super) asked: Bounds,
     /// Commits whose search of the log goes on in `tick`, each with the next entry it
     /// reads, at most `max_queue` of them. Each counts as waiting meanwhile.
     pub(super) searches: Vec<(Commit, u64)>,
@@ -186,6 +188,25 @@ impl Primary {
     /// Whether the no-op entry is committed, so the primary can answer clients.
     pub(super) fn is_ready(&self) -> bool {
         self.commit >= self.noop
+    }
+
+    /// The line and the cut that the last committed entry holds. A block below the line may be
+    /// deleted, and so may what only the versions before the cut use.
+    pub(super) fn in_force(&self, log: &Log) -> Bounds {
+        log.bounds_at(self.commit)
+            .expect("the commit point is not before the log's start")
+    }
+
+    /// Whether work whose oldest block is `oldest` wrote to a block below the line, so
+    /// that no entry may use it.
+    pub(super) fn is_expired(&self, log: &Log, oldest: Option<u64>) -> bool {
+        oldest.is_some_and(|block_id| block_id < self.in_force(log).line)
+    }
+
+    /// Whether the version that `commit` was built on is not kept any more, so that no merge
+    /// can read it. One with the head's root is always there.
+    pub(super) fn is_base_gone(&self, log: &Log, commit: &Commit) -> bool {
+        commit.base_index < self.in_force(log).cut && commit.base_root != log.root_at(self.commit)
     }
 
     /// The commits waiting: being evaluated or appended and not yet committed, queued,
@@ -331,6 +352,13 @@ impl Primary {
         job: u64,
         max_between: usize,
     ) -> io::Result<Message> {
+        // A base before the cut has the head's root. The versions between the two may be gone,
+        // and nothing has changed from the one to the other.
+        let from = if commit.base_index < self.in_force(log).cut {
+            self.commit
+        } else {
+            commit.base_index
+        };
         Ok(Message::Evaluate {
             job,
             base_index: commit.base_index,
@@ -338,7 +366,7 @@ impl Primary {
             head_index: self.commit,
             head_root: log.root_at(self.commit),
             proposal: commit.root,
-            between: roots_between(log, commit.base_index, self.commit, max_between)?,
+            between: roots_between(log, from, self.commit, max_between)?,
         })
     }
 
@@ -544,7 +572,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             worker: Some(worker),
             queue: VecDeque::new(),
             current: None,
-            line: 0,
+            asked: Bounds::default(),
             searches: Vec::new(),
             search_budget: SEARCH_PIECE,
             clients: HashMap::new(),

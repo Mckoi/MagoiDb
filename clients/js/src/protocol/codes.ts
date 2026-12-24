@@ -19,6 +19,8 @@ export const codes = {
   NoProfile: 204,
   BadName: 205,
   LastAdministrator: 206,
+  WindowTooShort: 207,
+  SnapshotsTooClose: 208,
 
   // 3xx: the statement.
   Parse: 300,
@@ -48,6 +50,8 @@ export const codes = {
   BadDefinition: 337,
   BadUpload: 338,
   ValueTooLong: 339,
+  UploadExpired: 340,
+  Reclaimed: 341,
 
   // 4xx: the commit.
   Conflict: 400,
@@ -56,6 +60,7 @@ export const codes = {
   InDoubt: 403,
   CommitFailed: 404,
   StatementFailed: 405,
+  Expired: 406,
 
   // 5xx: limits.
   Cancelled: 500,

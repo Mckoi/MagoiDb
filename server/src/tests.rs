@@ -6,6 +6,7 @@ mod commits;
 mod endings;
 mod large;
 mod profiles;
+mod retention;
 mod soak;
 mod stopping;
 mod support;

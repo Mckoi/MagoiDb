@@ -4,8 +4,9 @@ use super::disk::{DiskOutcome, ReadOutcome, ReadTask, RowPiece, SealRow};
 use super::partition::{
     CommitRejection, ENTRY_LEN, HELD_LEN, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps,
 };
+use super::retention::{KeptSnapshot, Retention};
 use super::runs::{MAX_LIST_IDS, Piece, RUN_LEN, Run};
-use super::sweep::{ListedBlock, ListedPartition, Sweep};
+use super::sweep::{ListedBlock, ListedPartition, SnapshotSpan, Sweep};
 use super::{NodeId, Reader, Time, WireError, Writer};
 
 /// The state of a block, as the lookup service records it or a block server reports it.
@@ -42,6 +43,57 @@ impl BlockState {
             }),
             _ => Err(WireError::Invalid("unknown block state")),
         }
+    }
+}
+
+/// How a [`Message::Rewrite`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteEnd {
+    /// The block's sealed file now holds only what was to be kept. It is the one of this
+    /// length and checksum.
+    Sealed { length: u64, checksum: u32 },
+    /// The block was deleted.
+    Freed,
+    /// The file does not hold this allocation, which was to be kept. The number is the
+    /// allocation's id within the block. The one who asked is at fault, so nothing was done.
+    Missing { id: u64 },
+    /// The lookup service does not allow it now, because of the state the block is in. The
+    /// block may also have another sealed file than the one named by now.
+    Refused,
+    /// No server could do it.
+    Failed,
+}
+
+impl RewriteEnd {
+    fn encode(&self, w: &mut Writer) {
+        match *self {
+            RewriteEnd::Sealed { length, checksum } => {
+                w.u8(0);
+                w.u64(length);
+                w.u32(checksum);
+            }
+            RewriteEnd::Freed => w.u8(1),
+            RewriteEnd::Missing { id } => {
+                w.u8(2);
+                w.u64(id);
+            }
+            RewriteEnd::Refused => w.u8(3),
+            RewriteEnd::Failed => w.u8(4),
+        }
+    }
+
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => RewriteEnd::Sealed {
+                length: r.u64()?,
+                checksum: r.u32()?,
+            },
+            1 => RewriteEnd::Freed,
+            2 => RewriteEnd::Missing { id: r.u64()? },
+            3 => RewriteEnd::Refused,
+            4 => RewriteEnd::Failed,
+            _ => return Err(WireError::Invalid("unknown end of a rewrite")),
+        })
     }
 }
 
@@ -136,6 +188,55 @@ pub enum Message {
     PartitionList {
         partitions: Vec<ListedPartition>,
         done: bool,
+    },
+    /// Asks for the retention of the partition `name` to be set, or that of partitions made
+    /// later if there is no name. Answered `RetentionIs`, `NotFound`, `RetentionTooShort` or
+    /// `SnapshotsTooClose`.
+    /// With `only_check` nothing is set, and the answer says whether it could be.
+    SetRetention {
+        name: Option<String>,
+        retention: Retention,
+        only_check: bool,
+    },
+    /// Asks for the retention of the partition `name`, or that of partitions made later.
+    GetRetention {
+        name: Option<String>,
+    },
+    RetentionIs {
+        retention: Retention,
+    },
+    /// A window must be at least `least` milliseconds long.
+    RetentionTooShort {
+        least: u64,
+    },
+    /// Snapshots must be at least `least` milliseconds apart.
+    SnapshotsTooClose {
+        least: u64,
+    },
+    /// Asks for the partition's cut to be moved to `cut`, which was worked out from
+    /// `retention`. It is refused if that is not the partition's retention any more. `added`
+    /// are versions before the cut to keep as snapshots, in order. The snapshots with an index
+    /// below `drop_before` are not kept any more.
+    MoveCut {
+        partition_id: u64,
+        cut: u64,
+        retention: Retention,
+        added: Vec<KeptSnapshot>,
+        drop_before: u64,
+    },
+    /// Asks which snapshots the partition `name` keeps. Answered `SnapshotsAre` or `NotFound`.
+    GetSnapshots {
+        name: String,
+    },
+    /// The partition's snapshots, in order. They are complete up to the version `cut`, the last
+    /// cut that was taken. The partition's log may not hold it yet.
+    SnapshotsAre {
+        cut: u64,
+        snapshots: Vec<KeptSnapshot>,
+    },
+    /// Whether the cut will be moved. It has moved once a committed entry holds it.
+    CutTaken {
+        taken: bool,
     },
     /// Asks for the blocks of `group` with the id `from` or above. Answered with a
     /// `BlockList`, in order of id.
@@ -304,8 +405,13 @@ pub enum Message {
         offset: u64,
         bytes: Vec<u8>,
     },
-    /// The lookup service tells a server to delete a block it is not in the set for.
+    /// The lookup service tells a server to delete a block. Either the server is not in the
+    /// block's set, or the block was freed.
     Drop {
+        block_id: u64,
+    },
+    /// The server has deleted the block's files, or had none.
+    Dropped {
         block_id: u64,
     },
     /// A server copying a sealed file tells the lookup service that `source` does not
@@ -315,6 +421,26 @@ pub enum Message {
         source: NodeId,
         length: u64,
         checksum: u32,
+    },
+
+    // Giving space back.
+    /// Asks for the sealed file of `length` and `checksum` to be replaced by one that holds
+    /// only the allocations in `keep`. If `keep` is empty, the block is deleted. The sweeper
+    /// sends this to the lookup service, which chooses a server and sends it on. The list
+    /// goes in pieces.
+    Rewrite {
+        block_id: u64,
+        length: u64,
+        checksum: u32,
+        keep: Piece,
+    },
+    /// The answer to a `Rewrite`, once there is one. `length` and `checksum` are those of the
+    /// request.
+    RewriteEnded {
+        block_id: u64,
+        length: u64,
+        checksum: u32,
+        end: RewriteEnd,
     },
 
     // A block server to its disk worker, and back.
@@ -334,6 +460,19 @@ pub enum Message {
         job: u64,
         block_id: u64,
         sync: bool,
+    },
+    /// Asks the disk worker to write a new sealed file of `block_id` under the job's
+    /// temporary name, synced if `sync`. It holds only the allocations in `keep`, taken from
+    /// the block's sealed file, which must have this length and checksum. The list goes in
+    /// pieces.
+    RewriteSealed {
+        job: u64,
+        block_id: u64,
+        length: u64,
+        checksum: u32,
+        chunk_size: u32,
+        sync: bool,
+        keep: Piece,
     },
     /// The disk worker's answer to a job.
     SealedBuilt {
@@ -465,36 +604,41 @@ pub enum Message {
     },
 
     // The lookup service and a partition's primary.
-    /// Asks for an entry whose line is `line` or above to be added to the partition's log.
-    /// It is answered `LineMoved` once such an entry is committed, and until then not at
-    /// all.
+    /// Asks for an entry whose line is `line` or above, and whose cut is `cut` or above, to
+    /// be added to the partition's log. It is answered `LineMoved` each time, and is asked
+    /// again until the answer says that such an entry is committed.
     MoveLine {
         partition_id: u64,
         epoch: u64,
         line: u64,
+        cut: u64,
     },
-    /// The last committed entry of the partition's log has the line `line`.
+    /// The last committed entry of the partition's log has the line `line` and the cut `cut`.
     LineMoved {
         partition_id: u64,
         line: u64,
+        cut: u64,
     },
 
     // A client and a partition's primary.
     GetHead {
         partition_id: u64,
     },
-    /// The head: the last committed entry.
+    /// The head: the last committed entry, with the line and the cut it holds.
     Head {
         epoch: u64,
         index: u64,
         root: Option<u128>,
+        line: u64,
+        cut: u64,
     },
     GetEntry {
         partition_id: u64,
         index: u64,
     },
     /// Asks for the version that was the newest at `time`, which is the last committed entry
-    /// added at that time or before. The answer is `Entry`, or `NotFound` if there was none.
+    /// added at that time or before. The answer is `Entry`, `NotFound` if there was none, or
+    /// `Reclaimed`.
     GetVersion {
         partition_id: u64,
         time: Time,
@@ -504,15 +648,25 @@ pub enum Message {
         index: u64,
         root: Option<u128>,
     },
-    /// Asks for the committed entries from `from` on, as many as one reply holds.
+    /// The entry asked for is before the cut. Its version is not kept any more, unless a
+    /// snapshot has the root `root`.
+    Reclaimed {
+        index: u64,
+        root: Option<u128>,
+    },
+    /// Asks for the committed entries from `from` on, `most` at the most, or as many as one
+    /// reply holds. Entries before the cut are given too, though the blocks of their versions
+    /// may be gone.
     GetEntries {
         partition_id: u64,
         from: u64,
+        most: u64,
     },
     /// Committed entries in order, none if `from` is past the head. `head` is the index of
-    /// the last committed entry.
+    /// the last committed entry, and `cut` is the cut it holds.
     Entries {
         head: u64,
+        cut: u64,
         entries: Vec<LogEntry>,
     },
     /// Asks for `root`, built on the entry `base_index` whose root is `base_root`, to
@@ -648,6 +802,20 @@ const BLOCK_MEASURED: u8 = 94;
 const GET_ENTRIES: u8 = 95;
 const ENTRIES: u8 = 96;
 const SWEEP: u8 = 97;
+const DROPPED: u8 = 98;
+const REWRITE: u8 = 99;
+const REWRITE_ENDED: u8 = 100;
+const REWRITE_SEALED: u8 = 101;
+const RECLAIMED: u8 = 102;
+const SET_RETENTION: u8 = 103;
+const GET_RETENTION: u8 = 104;
+const RETENTION_IS: u8 = 105;
+const RETENTION_TOO_SHORT: u8 = 106;
+const MOVE_CUT: u8 = 107;
+const CUT_TAKEN: u8 = 108;
+const SNAPSHOTS_TOO_CLOSE: u8 = 109;
+const GET_SNAPSHOTS: u8 = 110;
+const SNAPSHOTS_ARE: u8 = 111;
 
 fn encode_piece(piece: &Piece, w: &mut Writer) {
     w.u32(piece.fingerprint);
@@ -680,6 +848,17 @@ fn decode_piece(r: &mut Reader) -> Result<Piece, WireError> {
         total,
         runs,
     })
+}
+
+fn option_name(w: &mut Writer, name: Option<&str>) {
+    w.bool(name.is_some());
+    if let Some(name) = name {
+        w.name(name);
+    }
+}
+
+fn read_option_name(r: &mut Reader) -> Result<Option<String>, WireError> {
+    Ok(if r.bool()? { Some(r.name()?) } else { None })
 }
 
 fn encode_ids(ids: &[u64], w: &mut Writer) {
@@ -739,6 +918,10 @@ impl Message {
             Message::FetchFailed { .. } => FETCH_FAILED,
             Message::BuildSealed { .. } => BUILD_SEALED,
             Message::CheckSealed { .. } => CHECK_SEALED,
+            Message::Dropped { .. } => DROPPED,
+            Message::Rewrite { .. } => REWRITE,
+            Message::RewriteEnded { .. } => REWRITE_ENDED,
+            Message::RewriteSealed { .. } => REWRITE_SEALED,
             Message::SealedBuilt { .. } => SEALED_BUILT,
             Message::ScrubSealed { .. } => SCRUB_SEALED,
             Message::ReadJob { .. } => READ_JOB,
@@ -764,6 +947,16 @@ impl Message {
             Message::GetVersion { .. } => GET_VERSION,
             Message::MoveLine { .. } => MOVE_LINE,
             Message::LineMoved { .. } => LINE_MOVED,
+            Message::Reclaimed { .. } => RECLAIMED,
+            Message::SetRetention { .. } => SET_RETENTION,
+            Message::GetRetention { .. } => GET_RETENTION,
+            Message::RetentionIs { .. } => RETENTION_IS,
+            Message::RetentionTooShort { .. } => RETENTION_TOO_SHORT,
+            Message::MoveCut { .. } => MOVE_CUT,
+            Message::CutTaken { .. } => CUT_TAKEN,
+            Message::SnapshotsTooClose { .. } => SNAPSHOTS_TOO_CLOSE,
+            Message::GetSnapshots { .. } => GET_SNAPSHOTS,
+            Message::SnapshotsAre { .. } => SNAPSHOTS_ARE,
             Message::ListPartitions { .. } => LIST_PARTITIONS,
             Message::PartitionList { .. } => PARTITION_LIST,
             Message::ListBlocks { .. } => LIST_BLOCKS,
@@ -828,6 +1021,10 @@ impl Message {
             FETCH_FAILED => "FetchFailed",
             BUILD_SEALED => "BuildSealed",
             CHECK_SEALED => "CheckSealed",
+            DROPPED => "Dropped",
+            REWRITE => "Rewrite",
+            REWRITE_ENDED => "RewriteEnded",
+            REWRITE_SEALED => "RewriteSealed",
             SEALED_BUILT => "SealedBuilt",
             SCRUB_SEALED => "ScrubSealed",
             READ_JOB => "ReadJob",
@@ -853,6 +1050,16 @@ impl Message {
             GET_VERSION => "GetVersion",
             MOVE_LINE => "MoveLine",
             LINE_MOVED => "LineMoved",
+            RECLAIMED => "Reclaimed",
+            SET_RETENTION => "SetRetention",
+            GET_RETENTION => "GetRetention",
+            RETENTION_IS => "RetentionIs",
+            RETENTION_TOO_SHORT => "RetentionTooShort",
+            MOVE_CUT => "MoveCut",
+            CUT_TAKEN => "CutTaken",
+            SNAPSHOTS_TOO_CLOSE => "SnapshotsTooClose",
+            GET_SNAPSHOTS => "GetSnapshots",
+            SNAPSHOTS_ARE => "SnapshotsAre",
             LIST_PARTITIONS => "ListPartitions",
             PARTITION_LIST => "PartitionList",
             LIST_BLOCKS => "ListBlocks",
@@ -910,15 +1117,58 @@ impl Message {
                 partition_id,
                 epoch,
                 line,
+                cut,
             } => {
                 w.u64(*partition_id);
                 w.u64(*epoch);
                 w.u64(*line);
+                w.u64(*cut);
             }
-            Message::LineMoved { partition_id, line } => {
+            Message::LineMoved {
+                partition_id,
+                line,
+                cut,
+            } => {
                 w.u64(*partition_id);
                 w.u64(*line);
+                w.u64(*cut);
             }
+            Message::SetRetention {
+                name,
+                retention,
+                only_check,
+            } => {
+                option_name(w, name.as_deref());
+                retention.encode(w);
+                w.bool(*only_check);
+            }
+            Message::GetRetention { name } => option_name(w, name.as_deref()),
+            Message::RetentionIs { retention } => retention.encode(w),
+            Message::RetentionTooShort { least } => w.u64(*least),
+            Message::SnapshotsTooClose { least } => w.u64(*least),
+            Message::MoveCut {
+                partition_id,
+                cut,
+                retention,
+                added,
+                drop_before,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*cut);
+                retention.encode(w);
+                w.u64(*drop_before);
+                KeptSnapshot::encode_all(added, w);
+            }
+            Message::GetSnapshots { name } => w.name(name),
+            Message::SnapshotsAre { cut, snapshots } => {
+                w.u64(*cut);
+                KeptSnapshot::encode_all(snapshots, w);
+            }
+            Message::Reclaimed { index, root } => {
+                w.u64(*index);
+                w.option_u128(*root);
+            }
+            Message::CutTaken { taken } => w.bool(*taken),
             Message::ListPartitions { after } => w.u64(*after),
             Message::PartitionList { partitions, done } => {
                 w.bool(*done);
@@ -927,6 +1177,8 @@ impl Message {
                     w.u64(p.partition_id);
                     w.u32(p.group);
                     w.name(&p.name);
+                    p.retention.encode(w);
+                    p.snapshots.encode(w);
                 }
             }
             Message::ListBlocks { group, from } => {
@@ -948,12 +1200,18 @@ impl Message {
                 w.u64(*block_id);
                 w.u64(*bytes);
             }
-            Message::GetEntries { partition_id, from } => {
+            Message::GetEntries {
+                partition_id,
+                from,
+                most,
+            } => {
                 w.u64(*partition_id);
                 w.u64(*from);
+                w.u64(*most);
             }
-            Message::Entries { head, entries } => {
+            Message::Entries { head, cut, entries } => {
                 w.u64(*head);
+                w.u64(*cut);
                 w.u32(entries.len() as u32);
                 for entry in entries {
                     entry.encode(w);
@@ -967,7 +1225,47 @@ impl Message {
             Message::Locate { block_id }
             | Message::RequestSeal { block_id }
             | Message::Freeze { block_id }
-            | Message::Drop { block_id } => w.u64(*block_id),
+            | Message::Drop { block_id }
+            | Message::Dropped { block_id } => w.u64(*block_id),
+            Message::Rewrite {
+                block_id,
+                length,
+                checksum,
+                keep,
+            } => {
+                w.u64(*block_id);
+                w.u64(*length);
+                w.u32(*checksum);
+                encode_piece(keep, w);
+            }
+            Message::RewriteEnded {
+                block_id,
+                length,
+                checksum,
+                end,
+            } => {
+                w.u64(*block_id);
+                w.u64(*length);
+                w.u32(*checksum);
+                end.encode(w);
+            }
+            Message::RewriteSealed {
+                job,
+                block_id,
+                length,
+                checksum,
+                chunk_size,
+                sync,
+                keep,
+            } => {
+                w.u64(*job);
+                w.u64(*block_id);
+                w.u64(*length);
+                w.u32(*checksum);
+                w.u32(*chunk_size);
+                w.bool(*sync);
+                encode_piece(keep, w);
+            }
             Message::Located {
                 block_id,
                 servers,
@@ -1303,10 +1601,18 @@ impl Message {
                 w.u64(*partition_id);
                 w.u64(*promise);
             }
-            Message::Head { epoch, index, root } => {
+            Message::Head {
+                epoch,
+                index,
+                root,
+                line,
+                cut,
+            } => {
                 w.u64(*epoch);
                 w.u64(*index);
                 w.option_u128(*root);
+                w.u64(*line);
+                w.u64(*cut);
             }
             Message::GetEntry {
                 partition_id,
@@ -1528,6 +1834,28 @@ impl Message {
                 bytes: r.bytes()?,
             },
             DROP => Message::Drop { block_id: r.u64()? },
+            DROPPED => Message::Dropped { block_id: r.u64()? },
+            REWRITE => Message::Rewrite {
+                block_id: r.u64()?,
+                length: r.u64()?,
+                checksum: r.u32()?,
+                keep: decode_piece(r)?,
+            },
+            REWRITE_ENDED => Message::RewriteEnded {
+                block_id: r.u64()?,
+                length: r.u64()?,
+                checksum: r.u32()?,
+                end: RewriteEnd::decode(r)?,
+            },
+            REWRITE_SEALED => Message::RewriteSealed {
+                job: r.u64()?,
+                block_id: r.u64()?,
+                length: r.u64()?,
+                checksum: r.u32()?,
+                chunk_size: r.u32()?,
+                sync: r.bool()?,
+                keep: decode_piece(r)?,
+            },
             FETCH_FAILED => Message::FetchFailed {
                 block_id: r.u64()?,
                 source: NodeId(r.u64()?),
@@ -1665,6 +1993,8 @@ impl Message {
                 epoch: r.u64()?,
                 index: r.u64()?,
                 root: r.option_u128()?,
+                line: r.u64()?,
+                cut: r.u64()?,
             },
             GET_ENTRY => Message::GetEntry {
                 partition_id: r.u64()?,
@@ -1674,19 +2004,53 @@ impl Message {
                 partition_id: r.u64()?,
                 epoch: r.u64()?,
                 line: r.u64()?,
+                cut: r.u64()?,
             },
             LINE_MOVED => Message::LineMoved {
                 partition_id: r.u64()?,
                 line: r.u64()?,
+                cut: r.u64()?,
             },
+            RECLAIMED => Message::Reclaimed {
+                index: r.u64()?,
+                root: r.option_u128()?,
+            },
+            SNAPSHOTS_TOO_CLOSE => Message::SnapshotsTooClose { least: r.u64()? },
+            GET_SNAPSHOTS => Message::GetSnapshots { name: r.name()? },
+            SNAPSHOTS_ARE => Message::SnapshotsAre {
+                cut: r.u64()?,
+                snapshots: KeptSnapshot::decode_all(r)?,
+            },
+            SET_RETENTION => Message::SetRetention {
+                name: read_option_name(r)?,
+                retention: Retention::decode(r)?,
+                only_check: r.bool()?,
+            },
+            GET_RETENTION => Message::GetRetention {
+                name: read_option_name(r)?,
+            },
+            RETENTION_IS => Message::RetentionIs {
+                retention: Retention::decode(r)?,
+            },
+            RETENTION_TOO_SHORT => Message::RetentionTooShort { least: r.u64()? },
+            MOVE_CUT => Message::MoveCut {
+                partition_id: r.u64()?,
+                cut: r.u64()?,
+                retention: Retention::decode(r)?,
+                drop_before: r.u64()?,
+                added: KeptSnapshot::decode_all(r)?,
+            },
+            CUT_TAKEN => Message::CutTaken { taken: r.bool()? },
             LIST_PARTITIONS => Message::ListPartitions { after: r.u64()? },
             PARTITION_LIST => {
                 let done = r.bool()?;
-                let partitions = (0..r.count(14)?).map(|_| {
+                let partitions = (0..r.count(55)?).map(|_| {
                     Ok(ListedPartition {
                         partition_id: r.u64()?,
                         group: r.u32()?,
                         name: r.name()?,
+                        retention: Retention::decode(r)?,
+                        snapshots: SnapshotSpan::decode(r)?,
                     })
                 });
                 Message::PartitionList {
@@ -1722,12 +2086,15 @@ impl Message {
             GET_ENTRIES => Message::GetEntries {
                 partition_id: r.u64()?,
                 from: r.u64()?,
+                most: r.u64()?,
             },
             ENTRIES => {
                 let head = r.u64()?;
+                let cut = r.u64()?;
                 let entries = (0..r.count(ENTRY_LEN)?).map(|_| LogEntry::decode(r));
                 Message::Entries {
                     head,
+                    cut,
                     entries: entries.collect::<Result<_, WireError>>()?,
                 }
             }

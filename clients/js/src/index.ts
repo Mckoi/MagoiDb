@@ -16,7 +16,21 @@ export type { ProfileOptions } from './admin.js';
 export type { RetryOptions } from './retry.js';
 export { Integer, Real, integer, real } from './protocol/values.js';
 export type { Integers } from './protocol/values.js';
-export type { Column, ColumnType, Params, ProfileInfo } from './protocol/messages.js';
+export type {
+  Column,
+  ColumnType,
+  DatabaseRetention,
+  DatabaseSpace,
+  GroupSpace,
+  Params,
+  ProfileInfo,
+  Retention,
+  RetentionChange,
+  RetentionReport,
+  Snapshots,
+  SnapshotsKept,
+  Space,
+} from './protocol/messages.js';
 export { codes } from './protocol/codes.js';
 export type { CodeName } from './protocol/codes.js';
 export {

@@ -226,6 +226,7 @@ fn reshape_records_replay_and_the_read_only_replay_agrees() {
                 partition_id: 1,
                 meta,
                 members: vec![NodeId(500), NodeId(501), NodeId(502)],
+                retention: crate::wire::Retention::default(),
             },
             Record::EpochStarted {
                 partition_id: 1,

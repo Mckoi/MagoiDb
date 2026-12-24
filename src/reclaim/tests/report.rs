@@ -2,9 +2,8 @@
 
 use std::time::Duration;
 
-use super::support::{Blocks, Oracle, Sweeper, cluster, settings, total};
+use super::support::{Blocks, Oracle, Sweeper, cluster, lose_link, settings, total};
 use crate::engine::{Engine, Partition};
-use crate::reclaim::links::LinkFile;
 use crate::test_support::{PLAIN, Rng, SimCluster, SimConnector, client_partition, rk};
 use crate::transport::sim::SimConfig;
 use crate::wire::NodeId;
@@ -98,6 +97,32 @@ fn the_report_agrees_with_a_walk_of_every_version() {
     }
 }
 
+/// A marker asked for a range gives every id in it that is in use, the first one included
+/// and the one at its end left out.
+#[test]
+fn a_marker_answers_for_the_range_it_is_asked_for() {
+    let (mut c, _engine, dbs) = setup("sweep_range", SimConfig::default());
+    let oracle = Oracle::new(&mut c);
+    let mut rng = Rng::new(2);
+    for _ in 0..12 {
+        work(&dbs[0], &mut rng, &oracle);
+    }
+    let sweeper = Sweeper::start(&mut c);
+    sweeper.settled(&c);
+    let id = dbs[0].info().id;
+    let (all, _) = oracle.versions(&mut c, "one");
+    let all: Vec<u128> = all.into_keys().collect();
+    assert_eq!(sweeper.used(id, 0, u128::MAX), all);
+    for (n, pair) in all.windows(2).enumerate() {
+        assert_eq!(sweeper.used(id, pair[0], pair[1]), all[n..=n]);
+        assert_eq!(
+            sweeper.used(id, pair[0] + 1, pair[1] + 1),
+            all[n + 1..=n + 1]
+        );
+    }
+    sweeper.stop(&c);
+}
+
 /// With messages lost, doubled and out of order, and services that crash, the sweeper still
 /// finds every block in use.
 #[test]
@@ -157,18 +182,9 @@ fn a_block_in_use_and_not_noted_stops_the_group() {
 
     // The files of partition "one" lose a block that its newest version uses.
     let info = dbs[0].info().clone();
-    let dir = c.dir().join(format!("reclaim/partition-{}", info.id));
     let (_, live) = oracle.versions(&mut c, "one");
     let missing = *live.keys().nth(live.len() / 2).unwrap();
-    let mut found = 0;
-    for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
-        let file = LinkFile::open(path.clone()).unwrap();
-        let links: Vec<_> = file.scan(0).unwrap().map(Result::unwrap).collect();
-        let left: Vec<_> = links.iter().filter(|l| l.0 != missing).collect();
-        found += links.len() - left.len();
-        LinkFile::write(path, file.first, file.at, left.into_iter().map(|&l| Ok(l))).unwrap();
-    }
-    assert_eq!(found, 1);
+    lose_link(&c.dir().join("reclaim"), info.id, missing);
 
     let mut sweeper = Sweeper::start(&mut c);
     for _ in 0..2 {
@@ -189,6 +205,28 @@ fn a_block_in_use_and_not_noted_stops_the_group() {
                 "{space:?}"
             );
             assert_eq!(why.contains("partition one"), expected, "{space:?}");
+        }
+        sweeper.stop(&c);
+        sweeper = Sweeper::start(&mut c);
+    }
+
+    // Started again, it finds the block, and the report is right for both groups.
+    let other = dbs
+        .iter()
+        .map(|db| db.info().group)
+        .find(|&g| g != info.group);
+    let refused = sweeper.restart(other.unwrap()).unwrap_err();
+    assert!(refused.contains("is not stopped"), "{refused}");
+    sweeper.restart(info.group).unwrap();
+    for _ in 0..2 {
+        let space = sweeper.settled(&c);
+        for group in &space.groups {
+            let mut all = Blocks::new();
+            for db in dbs.iter().filter(|db| db.info().group == group.group) {
+                all.extend(oracle.versions(&mut c, db.name()).0);
+            }
+            assert_eq!(group.stopped, None, "{space:?}");
+            assert_eq!(group.live + group.old, total(&all), "{space:?}");
         }
         sweeper.stop(&c);
         sweeper = Sweeper::start(&mut c);

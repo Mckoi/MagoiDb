@@ -53,10 +53,11 @@ The file comments and rustdoc describe what each part does. This file keeps the 
 6. This primary has answered or queued a later commit of the client: `Superseded`.
 7. The base is not an entry of the log: `UnknownBase`.
 8. The commit's blocks were written for another group: `WrongGroup`.
-9. The base has been out of date for longer than `max_base_age`: `BaseTooOld`.
-10. `max_queue` commits are queued already: `Busy`.
+9. The commit wrote to a block below the line: `Expired`.
+10. The base has been out of date for longer than `max_base_age`: `BaseTooOld`.
+11. `max_queue` commits are queued already: `Busy`.
 
-A commit that passes them all is queued.
+A commit that passes them all is queued. The line can move while it waits, so check 9 is made again just before the commit is given to the worker.
 
 ### The search for a commit sent again
 
@@ -69,6 +70,8 @@ A commit that passes them all is queued.
 
 - The primary works on one commit at a time. It does not evaluate the next until the entry before is committed, so the head that a worker is given is always a committed entry.
 - An entry that moves the *line* takes its turn between two commits, so no commit is being evaluated when it is added. The primary answers the lookup service's `MoveLine` only when a committed entry holds that line. `.claude/rules/reclaim.md` says how the line is chosen.
+- **The line's check compares with the line of the last committed entry, and comes after the search.** The line then never depends on what one primary remembers. A commit that was added before the line moved is still answered `Committed`. A client that is told `Expired` also gets a line at least as high from the next `Head`, so `Tx::adopt` finds an expired upload on the next attempt.
+- A merged tree names the oldest block that the worker wrote it to. If that is below the line, the commit is answered `Unavailable` and not `Expired`. The client's own blocks are still safe, and a new merge writes new ones.
 - Every entry that a primary adds is made from `Log::next_entry`. This keeps the times from going down, and carries the line and the cut forward.
 - `Evaluate` carries the roots between the base and the head, up to `max_between` of them. If there are more, it carries none, and `Proposal::between` is `None`. A commit whose roots cannot be read from the old file is answered `Unavailable`.
 - A worker calls `begin_work` with its partition's group before each job, so that a merged tree is written to blocks of that group.
@@ -76,6 +79,14 @@ A commit that passes them all is queued.
 - A worker that has not answered within twice `evaluate_timeout` is replaced, and its commit is answered `Unavailable`.
 - A partition whose type is not in the server's `Registry` gets `HeadOnly`, which rejects every commit whose base is not the head. `Registry::new()` is empty. `model::registry()` has the library's types.
 - This layer knows no record key and no type but `HeadOnly`. The rules for keys and for merging records belong to the model library (`.claude/rules/model.md`). `docs/append-plan.md`, sections 6 to 8, is the design for merging appends.
+
+### The cut
+
+- The lookup service asks for a cut as it does for a line, and one entry can move both. A cut above the primary's commit point was not worked out from this log, so it is left out.
+- `GetEntry` and `GetVersion` answer `Reclaimed` for a version before the cut, with its index and root. A primary knows nothing of snapshots. The client asks the lookup service whether one has that root (`GetSnapshots`), and gives the version if so. It compares the root and not the index, since an entry can repeat the root of the one before it.
+- `GetEntries` still gives the entries themselves, because a marker that starts again needs the one at the cut.
+- A commit whose base is before the cut is refused as `BaseTooOld`, unless the head has the base's root. This is checked by the index when the commit arrives and again when its turn comes. The age alone would not do, because a new primary counts every base's age from its own start.
+- The worker is told of no version before the cut, since their trees may be gone.
 
 ### The age of a base
 

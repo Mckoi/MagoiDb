@@ -65,7 +65,8 @@ pub(super) fn index_of(c: &SimCluster, node: NodeId) -> usize {
 }
 
 /// Runs the network until the lookup service has sealed `block` and every server in
-/// its set holds the sealed file, byte for byte the same. Returns that file.
+/// its set holds the sealed file, byte for byte the same. Returns that file. After a
+/// rewrite, a server holds an older and longer file until it has copied the new one.
 pub(super) fn wait_until_sealed(c: &SimCluster, probe: &SimEndpoint, block: u64) -> Vec<u8> {
     for _ in 0..100 {
         let (servers, state) = locate(probe, block);
@@ -74,9 +75,9 @@ pub(super) fn wait_until_sealed(c: &SimCluster, probe: &SimEndpoint, block: u64)
                 .iter()
                 .map(|&s| sealed_file(c, index_of(c, s), block))
                 .collect();
-            if files.iter().all(|f| f.is_some()) {
+            let copied = |f: &Option<Vec<u8>>| f.as_ref().is_some_and(|f| f.len() as u64 == length);
+            if files.iter().all(copied) {
                 let file = files[0].clone().unwrap();
-                assert_eq!(file.len() as u64, length);
                 assert_eq!(crc32c(&file[..file.len() - 8]), checksum);
                 for other in &files {
                     assert_eq!(other.as_ref(), Some(&file), "copies differ");

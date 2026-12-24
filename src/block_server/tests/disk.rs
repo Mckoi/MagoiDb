@@ -172,7 +172,9 @@ fn a_cancelled_job_only_cleans_up_after_itself() {
     );
 
     let answers = play_worker(dir.path(), worker, &out);
-    assert!(exchange(&mut s, LOOKUP, 7, Message::Drop { block_id: 1 }, 4).is_empty());
+    let out = exchange(&mut s, LOOKUP, 7, Message::Drop { block_id: 1 }, 4);
+    assert_eq!(sent_to(&out, LOOKUP), [Message::Dropped { block_id: 1 }]);
+    assert_eq!(out.len(), 1);
     assert!(!s.open_path(1).exists());
     assert!(files_with(dir.path(), "build").is_empty());
     for (job, answer) in answers {

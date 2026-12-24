@@ -11,9 +11,12 @@ use crate::btree::{self, BTree, RecordKey, StopFlag};
 use crate::partition::Head;
 use crate::wire::Time;
 
-/// A read-only tree at one committed entry. It never changes, since blocks never
-/// change and the tree never frees them, so it can be kept as long as wanted. It holds
-/// a client set from the pool while it lives.
+/// A read-only tree at one committed entry. It never changes, since blocks never change. It
+/// can be read for as long as the partition keeps that version
+/// ([`Retention`](super::Retention)), which is for ever unless a window is set. That goes for
+/// a version that is kept as a snapshot too. After that
+/// its reads fail with [`PartitionError::Reclaimed`](super::PartitionError::Reclaimed). It
+/// holds a client set from the pool while it lives.
 pub struct View<C: Connector = LocalConnector> {
     partition: Partition<C>,
     head: Head,
@@ -26,10 +29,14 @@ const HELD: &str = "a view holds its tree and its set until it ends";
 impl<C: Connector> View<C> {
     /// Opens a view at `head` with `lease`'s block client.
     fn open(partition: Partition<C>, mut lease: Lease<C>, head: Head) -> Self {
-        let store = lease
+        let mut store = lease
             .store
             .take()
             .expect("an idle set has its block client");
+        let asked = partition.clone();
+        store.ask_if_missing(Some(Box::new(move |_| {
+            asked.is_reclaimed(head).unwrap_or(false)
+        })));
         let tree = BTree::open(store, head.root, partition.tree.clone())
             .expect("the partition's tree config was checked when it was found");
         Self {
@@ -142,7 +149,8 @@ impl<C: Connector> Partition<C> {
 
     /// A view at the committed entry `index`, an older version of the database.
     /// [`PartitionError::NotFound`](super::PartitionError::NotFound) if the log has no
-    /// such entry.
+    /// such entry, and [`Reclaimed`](super::PartitionError::Reclaimed) if the version is not
+    /// kept any more. [`kept`](Self::kept) says which versions there are.
     pub fn view_at(&self, index: u64) -> Result<View<C>, Error> {
         let mut lease = self.engine.lease();
         let head = lease.partitions.entry(self.name(), index)?;
@@ -156,7 +164,8 @@ impl<C: Connector> Partition<C> {
     /// the clock of the primary's computer when the entry was added. If that clock is set
     /// back, the entry takes the time of the entry before it, so times never go down. The
     /// call fails with [`PartitionError::NotFound`](super::PartitionError::NotFound) if the
-    /// partition had no entry at `time`.
+    /// partition had no entry at `time`, and with
+    /// [`Reclaimed`](super::PartitionError::Reclaimed) if the version is not kept any more.
     pub fn version_at(&self, time: SystemTime) -> Result<Head, Error> {
         // A time before 1970 is before every entry's.
         let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();

@@ -51,6 +51,8 @@ impl EditKind {
 pub struct Tx<C: Connector = LocalConnector> {
     partition: Partition<C>,
     base: Head,
+    /// The partition's line when the transaction began: blocks below it may be deleted.
+    line: u64,
     /// The client set, without its block client, which is in `tree`.
     lease: Option<Lease<C>>,
     tree: Option<BTree<Store<C>>>,
@@ -66,17 +68,26 @@ const HELD: &str = "a transaction holds its tree and its set until it ends";
 impl<C: Connector> Tx<C> {
     /// Reads the head with `lease`'s partition client and opens a tree at its root.
     pub(super) fn begin(partition: Partition<C>, mut lease: Lease<C>) -> Result<Self, Error> {
-        let base = lease.partitions.head(partition.name())?;
-        let store = lease
+        let (base, bounds) = lease.partitions.head_and_bounds(partition.name())?;
+        let mut store = lease
             .store
             .take()
             .expect("an idle set has its block client");
         store.begin_work(partition.info.group);
+        // What it reads is gone if its base is not kept any more. What it wrote itself may be
+        // gone once it is too old to commit.
+        let asked = partition.clone();
+        store.ask_if_missing(Some(Box::new(move |oldest| {
+            let is_old = |line| oldest.is_some_and(|id| id < line);
+            asked.bounds().is_ok_and(|b| is_old(b.line))
+                || asked.is_reclaimed(base).unwrap_or(false)
+        })));
         let tree = BTree::open(store, base.root, partition.tree.clone())
             .expect("the partition's tree config was checked when it was found");
         Ok(Self {
             partition,
             base,
+            line: bounds.line,
             lease: Some(lease),
             tree: Some(tree),
             edits: BTreeMap::new(),
@@ -239,9 +250,18 @@ impl<C: Connector> Tx<C> {
     /// ordinary change. An upload of nothing removes the record, and notes
     /// nothing if there is none. One of another partition is refused, as a resumed commit of
     /// another's is.
+    ///
+    /// An upload whose bytes may be deleted already is refused with
+    /// [`Error::UploadExpired`], which no new attempt cures. That is a failed edit, so the
+    /// transaction can no longer be committed. [`check_upload`](Self::check_upload) asks
+    /// first, and changes nothing.
     pub fn adopt(&mut self, key: RecordKey, uploaded: &Uploaded) -> Result<(), Error> {
         if !uploaded.is_of(&self.partition) {
             return Err(Error::Partition(PartitionError::NotFound));
+        }
+        if let Err(err) = self.check_upload(uploaded) {
+            self.error.get_or_insert(Error::UploadExpired);
+            return Err(err);
         }
         self.guarded(|tx| {
             // As in `put`.
@@ -252,6 +272,17 @@ impl<C: Connector> Tx<C> {
             tx.tree_mut()
                 .clone_record_as(uploaded.at(), upload::BYTES, key)
         })
+    }
+
+    /// Fails with [`Error::UploadExpired`] if `uploaded` was begun so long ago that its bytes
+    /// may be deleted already. An upload that passes can still expire before the transaction
+    /// commits. The commit is then rejected as
+    /// [`Expired`](crate::partition::CommitRejection::Expired).
+    pub fn check_upload(&self, uploaded: &Uploaded) -> Result<(), Error> {
+        match uploaded.oldest() {
+            Some(block_id) if block_id < self.line => Err(Error::UploadExpired),
+            _ => Ok(()),
+        }
     }
 
     /// A handle whose `Write` makes explicit appends to the record, as
@@ -319,9 +350,9 @@ impl<C: Connector> Tx<C> {
     /// committed.
     pub(super) fn failed(&mut self, err: BTreeError) -> Error {
         if self.error.is_none() {
-            self.error = Some(Error::Tree(err.clone()));
+            self.error = Some(err.clone().into());
         }
-        Error::Tree(err)
+        err.into()
     }
 
     /// Notes the key in the edit log as changed before its edit is applied: an edit

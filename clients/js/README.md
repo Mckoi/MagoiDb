@@ -387,6 +387,7 @@ Pool methods mirror `Connection`: `pool.run()`, `pool.transaction()`, `pool.batc
 For `BLOB` values too large to hold in memory at once, stream them in with `upload()` and stream them back with `{ references: true }`.
 
 - **Uploading**: `conn.upload(database, source, { signal?, attempts? })` accepts a `Uint8Array`, `Blob`, Node `Readable`, or any iterable/async iterable of `Uint8Array`. Pass the returned `Upload` as a parameter in `VALUES` or `SET` on the same connection and database. Always call `upload.discard()` (or use `await using`) when finished.
+  - Store an upload within 24 hours of starting it. After that, the statement that uses it fails with `UploadExpired`, which is not retried: call `upload()` again.
   - With a pool, use `pool.upload()` and pin the transaction to that upload's connection: `pool.transaction(db, fn, { on: upload })`. Pinned transactions are never retried on a different connection and fail immediately with `ConnectionError` if that connection is closed or not managed by the pool.
 - **Downloading**: pass `{ references: true }` to `tx.execute()` or `tx.query()` to receive `Reference` handles instead of `Buffer`s for large `BLOB` columns. Read slices with `ref.read(offset, length)` or stream with `ref.stream({ start?, end? })` while the transaction is open, then call `result.discard()` (or use `await using`).
 
@@ -474,7 +475,7 @@ await conn.close();
 
 ## Admin API
 
-Profiles with administrator privileges can manage databases and profiles via `conn.admin` (non-admin profiles receive a `NotAllowed` error):
+Profiles with administrator privileges can manage databases, profiles and old versions via `conn.admin` (non-admin profiles receive a `NotAllowed` error):
 
 ```js
 import { connect } from 'magoidb';
@@ -491,6 +492,15 @@ await conn.admin.putProfile('bob', { enabled: false }); // omits password to kee
 const profiles = await conn.admin.listProfiles();
 console.log(profiles.some((p) => p.name === 'bob' && !p.enabled)); // true
 await conn.admin.dropProfile('bob');
+
+const { databases } = await conn.admin.space();
+console.log(databases.map((db) => `${db.name}: ${db.live} bytes`));
+const day = 24 * 3600 * 1000;
+const snapshots = { every: day, keep: 180 * day, atLeast: 10 };
+const change = { database: 'archive', versions: 90 * day, atLeast: 50, snapshots };
+const preview = await conn.admin.retention(change); // changes nothing
+console.log(`would drop ${preview.databases[0].dropped} old versions`);
+await conn.admin.setRetention(change);
 // await conn.admin.stop(); // shuts down the server
 
 await conn.close();
@@ -499,6 +509,24 @@ await conn.close();
 `putProfile` sets both flags each time: `admin` defaults to `false` and `enabled` to `true`. To change an administrator's password, pass `admin: true` as well.
 
 The server always keeps one enabled administrator. Dropping, disabling, or demoting the last one fails with a `LastAdministrator` error and changes nothing.
+
+### Old versions
+
+A database keeps its old versions until an administrator sets a time for them. While a version is kept, the storage it uses is not given back.
+
+- `setRetention({ database, versions, atLeast, snapshots })` sets how long versions are kept: `versions` in milliseconds, or `'forever'`. At least `atLeast` versions stay, however old they are. What you leave out stays as it is. Without `database` the change is for every database, and for those created later.
+- `snapshots: { every, keep, atLeast }` keeps some versions for longer than `versions`. Each is the version that was the newest at a round moment in UTC, so with one day for `every`, at each midnight. A snapshot is kept for `keep` milliseconds, or `'forever'`, and at least `atLeast` of them stay. `snapshots: null` drops them all. Moments less than an hour apart fail with `SnapshotsTooClose`.
+- `retention(change)` takes the same argument and changes nothing. Its report says how many versions the change would keep and drop in each database. Called without an argument, it gives the current settings.
+- `since` in the reports is when the oldest version that is kept was committed. It is `null` for a database of which no version has ever been dropped.
+- `keptSnapshots` in the reports has the `count` of snapshots, and in `since` when the oldest was committed.
+- Versions that are dropped are gone for good. A longer time set later does not bring them back.
+- The shortest time is 24 hours by default. A shorter one fails with `WindowTooShort`.
+
+A transaction that is still open when its version is dropped fails with `Reclaimed`. The error has `retry` set, so `conn.transaction()` runs it again on a newer version.
+
+Both reports also list `_server`, the database in which the server keeps its profiles.
+
+`space()` reports, in bytes, what storage is used for: `live` by the newest versions, `old` by older versions alone, `dead` by nothing, and `givenBack` so far. The server works these sizes out from time to time, by default once an hour, and `live` once a day. If `stopped` is set for a group, a fault has stopped the server from giving space back, and the server's operator needs to look at it.
 
 ## Limits
 

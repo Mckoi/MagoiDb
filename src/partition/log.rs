@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::service::{FileSync, names};
 use crate::wire::partition::ENTRY_LEN;
-use crate::wire::{LogEntry, PartitionMeta, Reader, Time, WireError, Writer, crc32c};
+use crate::wire::{Bounds, LogEntry, PartitionMeta, Reader, Time, WireError, Writer, crc32c};
 
 /// What a log keeps in memory of the last entry it moved to its old file. The next entry is
 /// checked against it, and made from it, as if it were the entry itself. While no entry has
@@ -53,6 +53,13 @@ impl Start {
             time: Time(0),
             line: meta.line,
             cut: 0,
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Bounds {
+        Bounds {
+            line: self.line,
+            cut: self.cut,
         }
     }
 }
@@ -533,13 +540,13 @@ impl Log {
         }
     }
 
-    /// The line in force at the entry `index`, if that entry is the start or is held in
-    /// memory.
-    pub(crate) fn line_at(&self, index: u64) -> Option<u64> {
+    /// The line and the cut in force at the entry `index`, if that entry is the start or is
+    /// held in memory.
+    pub(crate) fn bounds_at(&self, index: u64) -> Option<Bounds> {
         if index == self.start.index {
-            Some(self.start.line)
+            Some(self.start.bounds())
         } else {
-            self.entry(index).map(|e| e.line)
+            self.entry(index).map(|e| Start::from(e).bounds())
         }
     }
 

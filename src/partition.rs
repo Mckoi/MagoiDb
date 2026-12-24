@@ -31,7 +31,9 @@ use std::time::Duration;
 use crate::block_store::{ClientConfig, ClusterBlockStore};
 use crate::btree::BTreeConfig;
 use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
-use crate::wire::{HeldPartition, Message, NodeId, Outcome, PartitionMeta, RejectReason, Time};
+use crate::wire::{
+    Bounds, HeldPartition, Message, NodeId, Outcome, PartitionMeta, RejectReason, Time,
+};
 
 mod client;
 mod log;
@@ -41,8 +43,8 @@ mod worker;
 
 pub use crate::host::{LocalHost, WorkerHost};
 pub use client::{
-    CommitError, Head, PartitionClient, PartitionClientConfig, PartitionError, PartitionInfo,
-    PendingCommit,
+    CommitError, Entries, Head, PartitionClient, PartitionClientConfig, PartitionError,
+    PartitionInfo, PendingCommit,
 };
 pub use merge::{Decision, HeadOnly, MergeFunction, Proposal, Registry};
 
@@ -431,16 +433,23 @@ impl<H: WorkerHost> PartitionServer<H> {
                 epoch: primary.epoch,
                 index: primary.commit,
                 root: p.log.root_at(primary.commit),
+                line: primary.in_force(&p.log).line,
+                cut: primary.in_force(&p.log).cut,
             },
             Err(reply) => *reply,
         }
     }
 
-    /// An entry that cannot be read from the old file is answered `Rejected` with
-    /// `Io`, which the client takes as `Unavailable`.
+    /// The version at `index`. One before the cut is answered `Reclaimed`, with its root, from
+    /// which the client learns whether a snapshot keeps it. An entry that cannot be read from
+    /// the old file is answered `Rejected` with `Io`, which the client takes as
+    /// `Unavailable`.
     fn on_get_entry(&self, partition_id: u64, index: u64) -> Message {
         match self.ready_primary(partition_id) {
             Ok((p, primary)) if index <= primary.commit => match p.log.read_root(index) {
+                Ok(root) if index < primary.in_force(&p.log).cut => {
+                    Message::Reclaimed { index, root }
+                }
                 Ok(root) => Message::Entry { index, root },
                 Err(_) => Message::Rejected {
                     reason: RejectReason::Io,
@@ -452,13 +461,15 @@ impl<H: WorkerHost> PartitionServer<H> {
     }
 
     /// The committed entries from `from` on, as many as one reply holds.
-    fn on_get_entries(&self, partition_id: u64, from: u64) -> Message {
+    fn on_get_entries(&self, partition_id: u64, from: u64, most: u64) -> Message {
+        let most = most.clamp(1, ENTRIES_AT_ONCE);
         match self.ready_primary(partition_id) {
             Ok((p, primary)) => {
                 let head = primary.commit;
-                let to = head.min(from.max(1).saturating_add(ENTRIES_AT_ONCE - 1));
+                let to = head.min(from.max(1).saturating_add(most - 1));
+                let cut = primary.in_force(&p.log).cut;
                 match p.log.read_entries(from, to) {
-                    Ok(entries) => Message::Entries { head, entries },
+                    Ok(entries) => Message::Entries { head, cut, entries },
                     Err(_) => Message::Rejected {
                         reason: RejectReason::Io,
                     },
@@ -636,8 +647,9 @@ impl<H: WorkerHost> PartitionServer<H> {
     }
 
     /// The checks after the search of the log: a commit below one of its client this
-    /// primary has answered or queued, a base not in the log (`known` false), a base
-    /// out of date for too long and a full queue; then the commit is queued.
+    /// primary has answered or queued, a base not in the log (`known` false), blocks of
+    /// another group or from below the line, a base that is not kept any more or out of date
+    /// for too long, and a full queue; then the commit is queued.
     fn after_search(&mut self, request: Commit, known: bool, now: Time, out: &mut Outbox) {
         let p = self
             .partitions
@@ -666,33 +678,45 @@ impl<H: WorkerHost> PartitionServer<H> {
             primary.reject(&p.log, &request, CommitRejection::WrongGroup, now, out);
             return;
         }
-        // 7. A base out of date for too long.
+        // 7. It wrote to a block below the line, which may be deleted already. This comes
+        // after the search, because a commit that was added before the line moved is still
+        // `Committed`.
+        if primary.is_expired(&p.log, request.oldest) {
+            primary.reject(&p.log, &request, CommitRejection::Expired, now, out);
+            return;
+        }
+        // 8. A base that is not kept any more, or out of date for too long. The first is told
+        // by its index, because a new primary counts the age of every base from its own start.
         let head_root = p.log.root_at(primary.commit);
-        if primary.base_age(request.base_index, request.base_root, head_root, now)
-            > Some(self.config.max_base_age)
+        if primary.is_base_gone(&p.log, &request)
+            || primary.base_age(request.base_index, request.base_root, head_root, now)
+                > Some(self.config.max_base_age)
         {
             primary.reject(&p.log, &request, CommitRejection::BaseTooOld, now, out);
             return;
         }
-        // 8. A full queue.
+        // 9. A full queue.
         if primary.queue.len() >= self.config.max_queue {
             primary.reject(&p.log, &request, CommitRejection::Busy, now, out);
             return;
         }
-        // 9. Queued.
+        // 10. Queued.
         let partition_id = request.partition_id;
         primary.heard(request.commit_id, true, now);
         primary.queue.push_back(request);
         self.drive_queue(partition_id, now, out);
     }
 
-    /// The lookup service asks for the line `line` in the partition's log. It is answered
-    /// if a committed entry holds that line, and asks again if not.
+    /// The lookup service asks for the line and the cut `asked` in the partition's log, and
+    /// asks again until a committed entry holds them. It is told each time what the last
+    /// committed entry holds. It may ask for a higher line each time, and what it asked for
+    /// before is in the log by then.
     fn on_move_line(
         &mut self,
         from: NodeId,
         request_id: u64,
-        (partition_id, epoch, line): (u64, u64, u64),
+        (partition_id, epoch): (u64, u64),
+        asked: Bounds,
         now: Time,
         out: &mut Outbox,
     ) {
@@ -705,18 +729,26 @@ impl<H: WorkerHost> PartitionServer<H> {
         if primary.epoch != epoch || !primary.is_ready() {
             return;
         }
-        let committed = p.log.line_at(primary.commit).unwrap_or(0);
-        if committed >= line {
-            let line = committed;
-            out.send(from, request_id, Message::LineMoved { partition_id, line });
+        let Bounds { line, cut } = primary.in_force(&p.log);
+        let moved = Message::LineMoved {
+            partition_id,
+            line,
+            cut,
+        };
+        out.send(from, request_id, moved);
+        if line >= asked.line && cut >= asked.cut {
             return;
         }
-        primary.line = primary.line.max(line);
+        primary.asked.line = primary.asked.line.max(asked.line);
+        // A cut names a committed entry. One past the head was not worked out from this log.
+        if asked.cut <= primary.commit {
+            primary.asked.cut = primary.asked.cut.max(asked.cut);
+        }
         self.drive_queue(partition_id, now, out);
     }
 
-    /// Adds the entry that moves the line, if a line is asked for that the log does not
-    /// hold. Returns whether it added one.
+    /// Adds the entry that moves the line or the cut, if one is asked for that the log does
+    /// not hold. Returns whether it added one.
     fn append_line(&mut self, partition_id: u64, now: Time, out: &mut Outbox) -> bool {
         let Some(p) = self.partitions.get_mut(&partition_id) else {
             return false;
@@ -724,11 +756,13 @@ impl<H: WorkerHost> PartitionServer<H> {
         let Some(primary) = &mut p.primary else {
             return false;
         };
-        if primary.line <= p.log.last().line {
+        let Bounds { line, cut } = p.log.last().bounds();
+        if primary.asked.line <= line && primary.asked.cut <= cut {
             return false;
         }
         let entry = crate::wire::LogEntry {
-            line: primary.line,
+            line: primary.asked.line.max(line),
+            cut: primary.asked.cut.max(cut),
             ..p.log.next_entry(primary.epoch, now)
         };
         if p.log.append(&[entry]).is_err() {
@@ -742,7 +776,7 @@ impl<H: WorkerHost> PartitionServer<H> {
     }
 
     /// Goes on to the next piece of work of `partition_id`, if the one before is done. An
-    /// entry that moves the line comes first, so that no commit is being evaluated when it
+    /// entry that moves the line or the cut comes first, so that no commit is being evaluated when it
     /// is added. Then the next queued commit is evaluated.
     fn drive_queue(&mut self, partition_id: u64, now: Time, out: &mut Outbox) {
         let Some(p) = self.partitions.get_mut(&partition_id) else {
@@ -766,6 +800,17 @@ impl<H: WorkerHost> PartitionServer<H> {
         let (Some(worker), Some(commit)) = (primary.worker, primary.queue.pop_front()) else {
             return;
         };
+        // The line may have moved while the commit waited. It cannot move again before the
+        // commit's entry is added.
+        if primary.is_expired(&p.log, commit.oldest) {
+            primary.reject(&p.log, &commit, CommitRejection::Expired, now, out);
+            return self.drive_queue(partition_id, now, out);
+        }
+        // So may the cut.
+        if primary.is_base_gone(&p.log, &commit) {
+            primary.reject(&p.log, &commit, CommitRejection::BaseTooOld, now, out);
+            return self.drive_queue(partition_id, now, out);
+        }
         primary.next_job += 1;
         let job = primary.next_job;
         let Ok(evaluate) = primary.evaluate_message(&p.log, &commit, job, self.config.max_between)
@@ -811,7 +856,14 @@ impl<H: WorkerHost> PartitionServer<H> {
         };
         let root = match outcome {
             Outcome::Accept => commit.root,
-            Outcome::Merged(root) => root,
+            // The worker's own blocks are from below the line. The client's are not, so
+            // the commit is worth sending again, to be merged into new blocks.
+            Outcome::Merged { oldest, .. } if primary.is_expired(&p.log, oldest) => {
+                primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
+                self.drive_queue(partition_id, now, out);
+                return;
+            }
+            Outcome::Merged { root, .. } => root,
             Outcome::Reject(reason) => {
                 primary.reject(&p.log, &commit, reason, now, out);
                 self.drive_queue(partition_id, now, out);
@@ -1011,13 +1063,15 @@ struct Commit {
     root: Option<u128>,
     /// The group its blocks were written for.
     group: u32,
+    /// The oldest block that anything was stored in for it.
+    oldest: Option<u64>,
 }
 
 /// The most entries one `Entries` holds.
 const ENTRIES_AT_ONCE: u64 = 4096;
 
-/// What a primary is working on: a commit, or an entry that moves the line. Only one at a
-/// time.
+/// What a primary is working on: a commit, or an entry that moves the line or the cut. Only
+/// one at a time.
 #[derive(Debug)]
 enum Current {
     /// Sent to the worker as `job`.
@@ -1029,7 +1083,7 @@ enum Current {
     },
     /// In the log at `index`, not yet committed.
     Appended { commit: Commit, index: u64 },
-    /// The entry at `index` moves the line, and is not yet committed.
+    /// The entry at `index` moves the line or the cut, and is not yet committed.
     Line { index: u64 },
 }
 
@@ -1208,8 +1262,10 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 partition_id,
                 epoch,
                 line,
+                cut,
             } if from == self.lookup => {
-                self.on_move_line(from, request_id, (partition_id, epoch, line), now, out);
+                let asked = Bounds { line, cut };
+                self.on_move_line(from, request_id, (partition_id, epoch), asked, now, out);
             }
             Message::GetHead { partition_id } => {
                 out.send(from, request_id, self.on_get_head(partition_id));
@@ -1221,8 +1277,13 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
             Message::GetEntries {
                 partition_id,
                 from: first,
+                most,
             } => {
-                out.send(from, request_id, self.on_get_entries(partition_id, first));
+                out.send(
+                    from,
+                    request_id,
+                    self.on_get_entries(partition_id, first, most),
+                );
             }
             Message::GetVersion { partition_id, time } => {
                 out.send(from, request_id, self.on_get_version(partition_id, time));
@@ -1235,8 +1296,7 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 base_root,
                 root,
                 group,
-                // Not checked yet: no block is deleted, so none can be missing.
-                oldest: _,
+                oldest,
             } => {
                 let commit = Commit {
                     partition_id,
@@ -1248,6 +1308,7 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                     base_root,
                     root,
                     group,
+                    oldest,
                 };
                 self.on_commit(commit, now, out);
             }

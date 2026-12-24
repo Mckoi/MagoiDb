@@ -73,3 +73,15 @@ ListProfiles; request 21, transaction 0
 Stop; request 22, transaction 0
 09000000241600000000000000
 
+GetSpace; request 23, transaction 0
+09000000251700000000000000
+
+Retention: of "shop", 90 days, 5 versions at least, daily snapshots, applied; request 24, transaction 0
+3f000000261800000000000000010400000073686f700100587ccf010000000105000000000000000101005c26050000000000b0f89e030000000a0000000000000001
+
+Retention: of every database, for ever, no snapshots, the number as it is, not applied; request 25, transaction 0
+170000002619000000000000000001ffffffffffffffff00010000
+
+Retention: of every database, all as it is; request 26, transaction 0
+0e000000261a000000000000000000000000
+

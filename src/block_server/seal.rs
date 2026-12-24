@@ -101,6 +101,8 @@ impl<H: WorkerHost> BlockServer<H> {
         // sealed version too: the block is being sealed again.
         self.remove_build(block_id);
         self.abandon_fetch(block_id);
+        // The answer below promises the version held now.
+        self.abandon_rewrite(block_id);
         if !self.blocks.contains_key(&block_id) {
             let path = self.open_path(block_id);
             let sync = self.config.sync_writes;
@@ -512,7 +514,7 @@ impl<H: WorkerHost> BlockServer<H> {
     /// Puts a sealed block in place of whatever the server held, and deletes the open
     /// file. The sealed file's name must be durable by now: once the open file is gone
     /// it is this server's only copy. A build of the block still under way is cancelled.
-    fn replace_with_sealed(&mut self, block_id: u64, sealed: SealedBlock) {
+    pub(super) fn replace_with_sealed(&mut self, block_id: u64, sealed: SealedBlock) {
         // Its file is closed, and the next read opens it.
         self.open_sealed.forget(block_id);
         let old = self.blocks.insert(block_id, Block::Sealed(sealed));
@@ -568,8 +570,9 @@ impl<H: WorkerHost> BlockServer<H> {
             return;
         }
         // A copy of another version is given up, and this one starts in a temporary
-        // file of its own.
+        // file of its own. So is a rewrite, since the block has another version now.
         self.abandon_fetch(block_id);
+        self.abandon_rewrite(block_id);
         let id = self.request_id();
         let path = temp_path(&self.dir, block_id, id, FETCH_EXTENSION);
         let file = OpenOptions::new()
@@ -791,19 +794,9 @@ impl<H: WorkerHost> BlockServer<H> {
                 return;
             }
         };
-        // Another version of the sealed file may be in place, and open.
-        if let Some(Block::Sealed(old)) = self.blocks.get(&block_id) {
-            old.close();
-        }
-        let path = self.path(block_id, SEALED_EXTENSION);
-        if names::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if self.replace_sealed(block_id, &tmp, written) != Some(true) {
             return;
         }
-        if !self.sync_names() {
-            return;
-        }
-        self.replace_with_sealed(block_id, SealedBlock::from_written(path, written));
         out.send(
             job.lookup,
             job.stamp,

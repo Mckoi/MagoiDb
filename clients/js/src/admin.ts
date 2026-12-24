@@ -5,7 +5,8 @@
 
 import type { Connection } from './connection.js';
 import * as messages from './protocol/messages.js';
-import type { ProfileInfo } from './protocol/messages.js';
+import { ProtocolError } from './errors.js';
+import type { ProfileInfo, RetentionChange, RetentionReport, Space } from './protocol/messages.js';
 
 /** What a profile is made or changed with. */
 export interface ProfileOptions {
@@ -46,6 +47,40 @@ export class Admin {
   async listProfiles(): Promise<ProfileInfo[]> {
     const answer = await this.#conn._ask(null, messages.listProfiles(), 'Profiles');
     return answer.kind === 'Profiles' ? answer.profiles : [];
+  }
+
+  /** What the server's stored bytes are used for, as it last found them. */
+  async space(): Promise<Space> {
+    const answer = await this.#conn._ask(null, messages.getSpace(), 'Space');
+    if (answer.kind !== 'Space') {
+      throw new ProtocolError(`no space in a ${answer.kind}`);
+    }
+    return answer.space;
+  }
+
+  /**
+   * Which old versions each database keeps. Given a new retention, what it would do: nothing is
+   * changed.
+   */
+  async retention(change: RetentionChange = {}): Promise<RetentionReport> {
+    return this.#retention(change, false);
+  }
+
+  /**
+   * Changes which old versions are kept. Those that the new retention leaves out are dropped for
+   * good. Refused, `WindowTooShort`, for a time shorter than a transaction may take, and
+   * `SnapshotsTooClose` for snapshots less than an hour apart.
+   */
+  async setRetention(change: RetentionChange): Promise<RetentionReport> {
+    return this.#retention(change, true);
+  }
+
+  async #retention(change: RetentionChange, apply: boolean): Promise<RetentionReport> {
+    const answer = await this.#conn._ask(null, messages.retention(change, apply), 'Retentions');
+    if (answer.kind !== 'Retentions') {
+      throw new ProtocolError(`no retention in a ${answer.kind}`);
+    }
+    return answer.report;
   }
 
   /** Asks the server to stop: a `Goodbye` follows once it does. */

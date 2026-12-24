@@ -7,6 +7,7 @@ mod damage;
 mod model;
 mod neighbours;
 mod repair;
+mod rewrite;
 mod seal;
 mod single;
 mod support;

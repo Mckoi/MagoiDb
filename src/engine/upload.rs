@@ -20,8 +20,8 @@ pub(super) const GATHERED: usize = if cfg!(test) { 1 << 10 } else { 1 << 20 };
 /// written and dropped past it.
 const MEMORY: usize = 8 << 20;
 
-/// Bytes being stored with no transaction open ([`Partition::upload`]). Dropped, they are
-/// seen by no one, and the blocks written stay on disk, as a rejected commit's do.
+/// Bytes being stored with no transaction open ([`Partition::upload`]). If it is dropped, no
+/// one sees them. The sweeper gives their space back later, as it does for a rejected commit.
 pub struct Upload<C: Connector = LocalConnector> {
     partition: Partition<C>,
     /// The client set, without its block client, which is in `tree`.
@@ -112,8 +112,10 @@ impl<C: Connector> fmt::Debug for Upload<C> {
 }
 
 /// Bytes stored by an [`Upload`], for any number of records of its partition's transactions
-/// ([`Tx::adopt`](super::Tx::adopt)). It holds nothing: the blocks are there for as long as
-/// nothing reclaims space.
+/// ([`Tx::adopt`](super::Tx::adopt)). It holds nothing, and nothing marks its blocks as used.
+/// They are kept for as long as uncommitted work is protected
+/// ([`ReclaimConfig::unfinished_for`](super::ReclaimConfig::unfinished_for)), and after that
+/// `adopt` refuses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uploaded {
     /// The partition's id: the leaves are of its caps.

@@ -5,5 +5,7 @@ mod groups;
 mod journal;
 mod line;
 mod partitions;
+mod retention;
+mod rewrite;
 mod servers;
 mod support;

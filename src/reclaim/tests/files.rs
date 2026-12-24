@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::reclaim::links::{Link, LinkFile, Merged, Position};
 use crate::test_support::{Rng, TempDir};
+use crate::wire::Time;
 
 fn position(through: u64) -> Position {
     Position {
@@ -11,6 +12,8 @@ fn position(through: u64) -> Position {
         root: Some(u128::MAX - 7),
         version: through / 2,
         line: 99,
+        time: Time(through * 1000),
+        changes: through / 3,
     }
 }
 
@@ -46,8 +49,9 @@ fn a_file_is_scanned_from_any_id() {
             let (id, _) = links[rng.below(n) as usize];
             from.extend([id - 1, id, id + 1]);
         }
-        for from in from {
-            let found: Result<Vec<Link>, _> = file.scan(from).unwrap().collect();
+        for (i, from) in from.into_iter().enumerate() {
+            let ahead = [1, 16, 3][i % 3];
+            let found: Result<Vec<Link>, _> = file.scan(from, ahead).unwrap().collect();
             let at = links.partition_point(|l| l.0 < from);
             assert_eq!(found.unwrap(), links[at..], "{n} links, from {from}");
         }
@@ -73,13 +77,13 @@ fn files_and_memory_are_brought_together() {
         .map(|(i, links)| write(&dir, &format!("{i}.links"), links))
         .collect();
     for from in [0, all[700].0, all[1999].0 + 1] {
-        let merged = Merged::new(&files, &parts[3], from).unwrap();
+        let merged = Merged::new(&files, &parts[3], from);
         let found: Result<Vec<Link>, _> = merged.collect();
         let at = all.partition_point(|l| l.0 < from);
         assert_eq!(found.unwrap(), all[at..]);
     }
     // A file made from them is the same as one made at once.
-    let merged = Merged::new(&files, &parts[3], 0).unwrap();
+    let merged = Merged::new(&files, &parts[3], 0);
     let joined = LinkFile::write(dir.path().join("joined.links"), 3, position(8), merged).unwrap();
     let whole = write(&dir, "whole.links", &all);
     let read = |file: &LinkFile| std::fs::read(&file.path).unwrap();
@@ -97,7 +101,7 @@ fn damage_anywhere_is_found() {
     let whole = std::fs::read(&file.path).unwrap();
     let is_sound = || {
         let opened = LinkFile::open(file.path.clone());
-        opened.is_ok_and(|f| f.scan(0).unwrap().all(|link| link.is_ok()))
+        opened.is_ok_and(|f| f.scan(0, 2).unwrap().all(|link| link.is_ok()))
     };
     assert!(is_sound());
     for at in (0..whole.len()).step_by(7) {

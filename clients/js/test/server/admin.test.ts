@@ -50,6 +50,48 @@ test("each administrator's request", async () => {
   await assert.rejects(server.connect({ profile: 'ann', password: 'hers' }), (err: unknown) => err instanceof DbError && err.code === 'LoginFailed');
 });
 
+test('the space used, and how long old versions are kept', async () => {
+  await root.admin.createDatabase('kept');
+  const space = await root.admin.space();
+  assert.ok(Array.isArray(space.groups) && Array.isArray(space.databases));
+  assert.ok(space.databases.every((d) => d.since === null));
+
+  const all = { versions: 'forever', atLeast: 100, snapshots: null };
+  const days = 90 * 24 * 3600 * 1000;
+  const of = async (name: string) => {
+    const { databases } = await root.admin.retention();
+    const { versions, atLeast, snapshots } = databases.find((d) => d.name === name)!;
+    return { versions, atLeast, snapshots };
+  };
+  const change = { database: 'kept', versions: days };
+  const told = await root.admin.retention(change);
+  assert.deepEqual(
+    told.databases.map((d) => [d.name, d.versions, d.atLeast, d.dropped, d.since]),
+    [['kept', days, 100, 0, null]],
+  );
+  assert.equal(told.later, null);
+  assert.deepEqual(await of('kept'), all);
+  await root.admin.setRetention(change);
+  assert.deepEqual(await of('kept'), { versions: days, atLeast: 100, snapshots: null });
+  const { later } = await root.admin.setRetention({ atLeast: 7 });
+  assert.deepEqual(later, { ...all, atLeast: 7 });
+  assert.deepEqual(await of('kept'), { versions: days, atLeast: 7, snapshots: null });
+  const snapshots = { every: 24 * 3600 * 1000, keep: 2 * days, atLeast: 10 };
+  const daily = await root.admin.setRetention({ database: 'kept', snapshots });
+  assert.deepEqual(daily.databases[0]!.keptSnapshots, { count: 0, since: null });
+  assert.deepEqual(await of('kept'), { versions: days, atLeast: 7, snapshots });
+  await root.admin.setRetention({ snapshots: null });
+  await root.admin.setRetention({ versions: 'forever', atLeast: 100 });
+  assert.deepEqual(await of('kept'), all);
+
+  const refused = (code: string) => (err: unknown) => err instanceof DbError && err.code === code && !err.retry;
+  await assert.rejects(root.admin.setRetention({ versions: 60_000 }), refused('WindowTooShort'));
+  const close = { every: 60_000, keep: days, atLeast: 1 };
+  await assert.rejects(root.admin.setRetention({ snapshots: close }), refused('SnapshotsTooClose'));
+  await assert.rejects(root.admin.retention({ database: 'none' }), refused('NoDatabase'));
+  await assert.rejects(root.admin.retention({ versions: -1 }), RangeError);
+});
+
 test("each refused to a profile that is no administrator's", async () => {
   await root.admin.putProfile('bob', { password: 'his' });
   const bob = await server.connect({ profile: 'bob', password: 'his' });
@@ -58,6 +100,9 @@ test("each refused to a profile that is no administrator's", async () => {
   await assert.rejects(bob.admin.putProfile('eve', { password: 'x' }), refused);
   await assert.rejects(bob.admin.dropProfile('root'), refused);
   await assert.rejects(bob.admin.listProfiles(), refused);
+  await assert.rejects(bob.admin.space(), refused);
+  await assert.rejects(bob.admin.retention(), refused);
+  await assert.rejects(bob.admin.setRetention({ versions: 'forever' }), refused);
   await assert.rejects(bob.admin.stop(), refused);
   await bob.close();
 });

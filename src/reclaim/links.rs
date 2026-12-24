@@ -1,14 +1,16 @@
 //! A file of links: ids of allocations with their lengths, sorted by id, each once.
 //!
 //! ```text
-//! file:    [header: 100 bytes] [page] [page] ...
+//! file:    [header: 116 bytes] [page] [page] ...
 //! header:  [magic: 4 bytes] [first: u64] [through: u64] [version: u64] [line: u64]
+//!          [time: u64] [changes: u64]
 //!          [has root: u8] [root: u128] [count: u64] [lowest: u128] [highest: u128]
 //!          [reserved: 3 bytes] [checksum: u32]
 //! page:    200 x ([id: u128] [length: u32]) [checksum: u32], the last with fewer
 //! ```
 //!
-//! It holds the links of a partition's versions `first..=through`. The checksums are CRC-32C
+//! It holds the links of a partition's versions `first..=through`, or every allocation that
+//! one version uses (see [`marker`](super::marker)). The checksums are CRC-32C
 //! over the bytes before them, the page's own alone. A file is written under a temporary
 //! name, synced and renamed, so one with its name is whole. The pages are all of one size,
 //! so an id is found by a binary search that reads a few of them.
@@ -20,18 +22,21 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::service::names;
-use crate::wire::{Reader, WireError, Writer, crc32c};
+use crate::wire::{LogEntry, Reader, Time, WireError, Writer, crc32c};
 
 /// An allocation's id and its length.
 pub(super) type Link = (u128, u32);
 
-const MAGIC: [u8; 4] = *b"DBLK";
-const HEADER_LEN: usize = 100;
+const MAGIC: [u8; 4] = *b"DBL2";
+const HEADER_LEN: usize = 116;
 const LINK_LEN: usize = 20;
 const PER_PAGE: usize = 200;
 const PAGE_LEN: usize = PER_PAGE * LINK_LEN + 4;
-/// How many pages a scan reads at once.
+/// How many pages a scan reads at once, if few files are read together.
 const READ_AHEAD: usize = 16;
+/// How many pages all scans of one [`Merged`] read ahead together at the most, or one for each
+/// if there are more files than that. It is 16 MiB.
+const READ_AHEAD_TOGETHER: usize = 4096;
 
 /// How far a partition has been looked at, as a file holds it: the state from which the
 /// next version is looked at.
@@ -45,6 +50,32 @@ pub(super) struct Position {
     pub(super) version: u64,
     /// The line of the entry `through`.
     pub(super) line: u64,
+    /// When the entry `version` was added.
+    pub(super) time: Time,
+    /// How many entries changed the root, counted from where the partition was first looked
+    /// at. Two of these numbers tell how many versions lie between two positions.
+    pub(super) changes: u64,
+}
+
+impl Position {
+    /// The position once `entry`, the next one, has been looked at.
+    pub(super) fn after(self, entry: &LogEntry) -> Self {
+        let next = Self {
+            through: entry.index,
+            line: entry.line,
+            ..self
+        };
+        if entry.root == self.root {
+            return next;
+        }
+        Self {
+            root: entry.root,
+            version: entry.index,
+            time: entry.time,
+            changes: self.changes + 1,
+            ..next
+        }
+    }
 }
 
 /// A file of links. It is opened anew by each scan.
@@ -56,8 +87,8 @@ pub(super) struct LinkFile {
     /// Where the partition was when the file was written.
     pub(super) at: Position,
     count: u64,
-    lowest: u128,
-    highest: u128,
+    pub(super) lowest: u128,
+    pub(super) highest: u128,
 }
 
 fn invalid(path: &Path, why: &str) -> io::Error {
@@ -119,7 +150,10 @@ impl LinkFile {
     fn header(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.raw(&MAGIC);
-        for v in [self.first, self.at.through, self.at.version, self.at.line] {
+        let at = self.at;
+        for v in [
+            self.first, at.through, at.version, at.line, at.time.0, at.changes,
+        ] {
             w.u64(v);
         }
         w.bool(self.at.root.is_some());
@@ -146,6 +180,7 @@ impl LinkFile {
         let read = |r: &mut Reader| -> Result<Self, WireError> {
             let first = r.u64()?;
             let (through, version, line) = (r.u64()?, r.u64()?, r.u64()?);
+            let (time, changes) = (Time(r.u64()?), r.u64()?);
             let has_root = r.bool()?;
             let root = r.u128()?;
             Ok(Self {
@@ -156,6 +191,8 @@ impl LinkFile {
                     root: has_root.then_some(root),
                     version,
                     line,
+                    time,
+                    changes,
                 },
                 count: r.u64()?,
                 lowest: r.u128()?,
@@ -172,26 +209,31 @@ impl LinkFile {
         Ok(found)
     }
 
-    /// The links with the id `from` or above, in order.
-    pub(super) fn scan(&self, from: u128) -> io::Result<Scan> {
+    /// Whether it holds a link with the id `from` or above.
+    fn reaches(&self, from: u128) -> bool {
+        self.count > 0 && self.highest >= from
+    }
+
+    /// The links with the id `from` or above, in order, read `ahead` pages at a time.
+    pub(super) fn scan(&self, from: u128, ahead: usize) -> io::Result<Scan> {
         let mut scan = Scan {
             path: self.path.clone(),
-            file: None,
+            ahead,
             page: 0,
             count: self.count,
             links: Vec::new().into_iter(),
         };
-        if self.count == 0 || self.highest < from {
+        if !self.reaches(from) {
             scan.page = scan.pages();
             return Ok(scan);
         }
-        scan.file = Some(File::open(&self.path)?);
         if self.lowest < from {
+            let mut file = File::open(&self.path)?;
             // The first page whose last id is not below `from`.
             let (mut low, mut high) = (0, scan.pages() - 1);
             while low < high {
                 let middle = low + (high - low) / 2;
-                let last = scan.read_pages(middle, 1)?.pop();
+                let last = scan.read_pages(&mut file, middle, 1)?.pop();
                 if last.is_some_and(|(id, _)| id < from) {
                     low = middle + 1;
                 } else {
@@ -199,7 +241,7 @@ impl LinkFile {
                 }
             }
             scan.page = low;
-            let mut links = scan.read_pages(low, 1)?;
+            let mut links = scan.read_pages(&mut file, low, 1)?;
             scan.page += 1;
             links.retain(|&(id, _)| id >= from);
             scan.links = links.into_iter();
@@ -216,11 +258,13 @@ fn write_page(out: &mut impl Write, page: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// The links of one file, read a few pages at a time.
+/// The links of one file, read a few pages at a time. The file is open only during a read, so
+/// that any number of scans can be under way.
 #[derive(Debug)]
 pub(super) struct Scan {
     path: PathBuf,
-    file: Option<File>,
+    /// How many pages it reads at once.
+    ahead: usize,
     /// The next page to read.
     page: u64,
     /// The links in the whole file.
@@ -234,11 +278,10 @@ impl Scan {
     }
 
     /// The links of up to `n` pages from `page` on.
-    fn read_pages(&mut self, page: u64, n: usize) -> io::Result<Vec<Link>> {
+    fn read_pages(&self, file: &mut File, page: u64, n: usize) -> io::Result<Vec<Link>> {
         let start = page * PER_PAGE as u64;
         let links = (self.count - start).min((n * PER_PAGE) as u64) as usize;
         let mut bytes = vec![0; links * LINK_LEN + links.div_ceil(PER_PAGE) * 4];
-        let file = self.file.as_mut().expect("opened by the scan");
         file.seek(SeekFrom::Start(HEADER_LEN as u64 + page * PAGE_LEN as u64))?;
         file.read_exact(&mut bytes)?;
         let mut out = Vec::with_capacity(links);
@@ -269,9 +312,10 @@ impl Iterator for Scan {
         if self.page >= self.pages() {
             return None;
         }
-        match self.read_pages(self.page, READ_AHEAD) {
+        let read = |mut file| self.read_pages(&mut file, self.page, self.ahead);
+        match File::open(&self.path).and_then(read) {
             Ok(links) => {
-                self.page += READ_AHEAD as u64;
+                self.page += self.ahead as u64;
                 self.links = links.into_iter();
                 self.links.next().map(Ok)
             }
@@ -283,13 +327,34 @@ impl Iterator for Scan {
     }
 }
 
+/// Where links come from.
+enum Source<'a> {
+    /// A file not read yet.
+    Closed(&'a LinkFile),
+    Open(Scan),
+    Memory(std::slice::Iter<'a, Link>),
+    Ended,
+}
+
 /// Links from several places, each in order, brought together in order, each id once.
+///
+/// A partition can have a file for each day of years. New blocks have higher ids than old
+/// ones, so most of the files hold ranges of ids that overlap little. The reading of a file
+/// starts when its range is reached and ends with it, so that few are read at a time. The files
+/// of snapshots can overlap much more, so with many files each scan reads less ahead.
 pub(super) struct Merged<'a> {
-    sources: Vec<Box<dyn Iterator<Item = io::Result<Link>> + 'a>>,
-    /// The next link of each source that has one.
-    next: BinaryHeap<Reverse<(Link, usize)>>,
+    sources: Vec<Source<'a>>,
+    /// The first id to give.
+    from: u128,
+    /// How many pages each scan reads at once.
+    ahead: usize,
+    /// The next link of each source that has one: its id, its length and the source. A closed
+    /// file is there with its lowest id, and comes before a link with the same id.
+    next: BinaryHeap<Reverse<(u128, Option<u32>, usize)>>,
     last: Option<u128>,
     failed: Option<io::Error>,
+    #[cfg(test)]
+    pub(super) most_open: usize,
 }
 
 impl<'a> Merged<'a> {
@@ -298,31 +363,53 @@ impl<'a> Merged<'a> {
         files: impl IntoIterator<Item = &'a LinkFile>,
         memory: &'a [Link],
         from: u128,
-    ) -> io::Result<Self> {
+    ) -> Self {
+        let start = memory.partition_point(|&(id, _)| id < from);
         let mut merged = Self {
-            sources: Vec::new(),
+            sources: vec![Source::Memory(memory[start..].iter())],
+            from,
+            ahead: READ_AHEAD,
             next: BinaryHeap::new(),
             last: None,
             failed: None,
+            #[cfg(test)]
+            most_open: 0,
         };
-        for file in files {
-            merged.add(Box::new(file.scan(from)?));
+        merged.advance(0);
+        for file in files.into_iter().filter(|f| f.reaches(from)) {
+            let reached = Reverse((file.lowest.max(from), None, merged.sources.len()));
+            merged.next.push(reached);
+            merged.sources.push(Source::Closed(file));
         }
-        let start = memory.partition_point(|&(id, _)| id < from);
-        merged.add(Box::new(memory[start..].iter().map(|&link| Ok(link))));
-        Ok(merged)
+        merged.ahead = (READ_AHEAD_TOGETHER / merged.sources.len()).clamp(1, READ_AHEAD);
+        merged
     }
 
-    fn add(&mut self, source: Box<dyn Iterator<Item = io::Result<Link>> + 'a>) {
-        self.sources.push(source);
-        self.advance(self.sources.len() - 1);
-    }
-
+    /// Takes the next link of a source.
     fn advance(&mut self, source: usize) {
-        match self.sources[source].next() {
-            Some(Ok(link)) => self.next.push(Reverse((link, source))),
+        if let Source::Closed(file) = &self.sources[source] {
+            match file.scan(self.from, self.ahead) {
+                Ok(scan) => self.sources[source] = Source::Open(scan),
+                Err(err) => {
+                    self.failed = Some(err);
+                    return;
+                }
+            }
+            #[cfg(test)]
+            {
+                let open = self.sources.iter().filter(|s| matches!(s, Source::Open(_)));
+                self.most_open = self.most_open.max(open.count());
+            }
+        }
+        let next = match &mut self.sources[source] {
+            Source::Open(scan) => scan.next(),
+            Source::Memory(links) => links.next().map(|&link| Ok(link)),
+            Source::Closed(_) | Source::Ended => None,
+        };
+        match next {
+            Some(Ok((id, len))) => self.next.push(Reverse((id, Some(len), source))),
             Some(Err(err)) => self.failed = Some(err),
-            None => {}
+            None => self.sources[source] = Source::Ended,
         }
     }
 }
@@ -336,11 +423,13 @@ impl Iterator for Merged<'_> {
                 self.next.clear();
                 return Some(Err(err));
             }
-            let Reverse((link, source)) = self.next.pop()?;
+            let Reverse((id, len, source)) = self.next.pop()?;
             self.advance(source);
-            if self.last != Some(link.0) {
-                self.last = Some(link.0);
-                return Some(Ok(link));
+            if let Some(len) = len
+                && self.last != Some(id)
+            {
+                self.last = Some(id);
+                return Some(Ok((id, len)));
             }
         }
     }

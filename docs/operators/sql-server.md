@@ -50,6 +50,8 @@ Each command is run as an administrator: `magoidb-server admin ADDRESS --as NAME
 | `put-profile NAME` | Creates a profile, or changes an existing one |
 | `drop-profile NAME` | Deletes a profile |
 | `create-database NAME` | Creates a database |
+| `space` | Shows what the stored bytes are used for ([`operations.md`](operations.md), section 8). The report is the last one the server made. By default its sizes are worked out once an hour, and those of the newest versions once a day. Both are worked out sooner after old versions have been dropped. |
+| `retention` | Shows or changes how long old versions of the databases are kept (below) |
 | `stop` | Shuts the server down (section 4) |
 
 `put-profile` takes three flags:
@@ -71,6 +73,21 @@ root, an administrator
 - **When a change applies:** from the profile's next transaction. Transactions already open run to their end.
 - **Permissions:** every enabled profile can use every database.
 - **Names and passwords** are 1 to 255 bytes long.
+
+### How long old versions are kept
+
+`retention` shows it for every database. `--versions 90d` (or `36h`, or `forever`), `--at-least N` and `--snapshots 1d:180d:10` (or `none`) ask for another setting, and `--database NAME` for one database alone. Without `--yes` the command only says how many versions the change would drop:
+
+```text
+$ echo secret | magoidb-server admin 127.0.0.1:5480 --as root retention --database shop --versions 90d
+partition shop: versions for 90 days, 100 at least
+  all 7 versions so far are kept
+Nothing was changed. Give --yes to make the change.
+```
+
+- Without `--database` the change is for every database, for those created later, and for `_server`, in which the server keeps its profiles.
+- Versions that are dropped are gone for good. Section 8 of [`operations.md`](operations.md) has the details, and says what `--snapshots` keeps.
+- A transaction that has been open for longer than versions are kept fails with `Reclaimed`. The client can run it again.
 
 ### Lost administrator access
 
@@ -160,6 +177,8 @@ These are fields of `magoidb_server::Limits`. They have no command-line options:
 | Upload bytes sent ahead of what the server has taken | 1 MiB |
 | Length of an upload | No limit |
 
+One more limit is the system's own, `LocalConfig::reclaim.unfinished_for`: data that is not committed is protected for 24 hours. A transaction, or an upload, that takes longer from its first write to its commit fails with `Expired` or `UploadExpired`.
+
 **Memory:** with 64 transactions each using all it may, the memory that is counted can reach about 21 GiB.
 
 ### Large values
@@ -172,4 +191,4 @@ These are fields of `magoidb_server::Limits`. They have no command-line options:
   | 16 GiB | 4.9 s | 914 MiB |
 
 - **Practical maximum:** a merge may take at most 30 s. Past roughly 60 GiB (calculated, not tested), a commit made alongside others may never succeed.
-- **Unused uploads stay on disk.** Space is not reclaimed yet, even for an upload that no row uses.
+- **An upload that no row uses is usually removed from the disk** some time after 24 hours. A value that a row once had stays for as long as the versions that have it are kept.
