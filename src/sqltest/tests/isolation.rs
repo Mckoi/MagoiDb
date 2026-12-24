@@ -95,12 +95,13 @@ fn the_check_of_the_files() {
     );
 }
 
-/// The check of the layout: a folder not listed, a file outside a folder, a folder in a
-/// folder and a file that is not a script each fail it.
+/// The check of the layout: a folder not listed, a file outside a folder (other than
+/// `README.md`), a folder in a folder and a file that is not a script each fail it.
 #[test]
 fn the_check_of_the_layout() {
     let dir = TempDir::new("sqltest-layout");
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::write(dir.path().join("README.md"), "").unwrap();
     std::fs::write(dir.path().join("a/one.sqltest"), "").unwrap();
     assert_eq!(check_layout(dir.path(), &["a"]), Ok(()));
     let err = check_layout(dir.path(), &["a", "b"]).unwrap_err();

@@ -34,8 +34,8 @@ run that blesses prints the files it wrote; Rust's test harness shows them with
 
 **A new folder** is a line in the `folders!` list in `src/sqltest.rs`.
 `sqltest::every_folder_is_listed` fails on anything the runner would never read: a
-folder of `sqltests/` that is not listed, a file outside a folder, and anything in a
-folder that is not a `.sqltest` file.
+folder of `sqltests/` that is not listed, a file outside a folder other than `README.md`,
+and anything in a folder that is not a `.sqltest` file.
 
 ## 2. A file
 

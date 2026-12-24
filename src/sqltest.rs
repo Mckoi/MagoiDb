@@ -221,8 +221,8 @@ fn every_folder_is_listed() {
     }
 }
 
-/// `root` holds the folders listed and nothing else, and each folder holds script files
-/// and nothing else: a file the runner would never read is an error.
+/// `root` holds the folders listed (and optionally `README.md`) and nothing else. Each
+/// folder holds script files and nothing else: a file the runner would never read is an error.
 fn check_layout(root: &Path, folders: &[&str]) -> Result<(), String> {
     let entries = |dir: &Path| -> Result<Vec<PathBuf>, String> {
         let mut paths = std::fs::read_dir(dir)
@@ -241,7 +241,7 @@ fn check_layout(root: &Path, folders: &[&str]) -> Result<(), String> {
     for path in entries(root)? {
         if path.is_dir() {
             on_disk.push(name(&path));
-        } else {
+        } else if name(&path) != "README.md" {
             errors.push(format!(
                 "sqltests/{}: a file outside a folder, never run",
                 name(&path)
