@@ -128,7 +128,7 @@ applies determines the response:
 | The primary has answered or queued a later commit under the same client ID | Rejected: `Superseded` |
 | The base is not an entry of this log | Rejected: `UnknownBase` |
 | The commit's blocks were written for another group than the partition's | Rejected: `WrongGroup` |
-| The commit uses data written so long ago that it is no longer protected (24 hours by default) | Rejected: `Expired` |
+| The commit references uncommitted data older than the protection window (24 hours by default) | Rejected: `Expired` |
 | The base stopped being the head more than `max_base_age` ago (one hour by default) | Rejected: `BaseTooOld` |
 | `max_queue` commits are already waiting (64 by default) | `Busy`. The client resends the commit. |
 | None of the above | The commit is queued. |
@@ -167,35 +167,26 @@ of section 8 says never to resend a rejected commit.
 - A base's age may be computed as up to one thousandth of `max_base_age` too young (3.6
   seconds for one hour), but never too old.
 
-### A base that is dropped
+### Dropped base versions
 
-If the partition has a retention, its old versions are dropped in time ([`introduction.md`](introduction.md),
-section 4). A transaction whose base has been dropped, and is not kept as a snapshot either, cannot
-go on:
+When a partition has a retention policy, older versions are eventually dropped ([`introduction.md`](introduction.md),
+section 4). If a transaction's base version is dropped (and is not retained as a snapshot):
 
-- Its reads fail with `Error::Partition(PartitionError::Reclaimed)` once they need deleted data.
-- Its commit is rejected as `BaseTooOld`, unless the head has the same root as the base.
+- Reads fail with `Error::Partition(PartitionError::Reclaimed)` as soon as they access reclaimed blocks.
+- Committing is rejected with `BaseTooOld`, unless the head still shares the same root as the base.
 
-If the base is kept as a snapshot, the transaction can still read, but its commit is rejected all the same.
+If the base version is retained as a snapshot, the transaction can continue reading, though committing is still rejected.
 
-A retention can be no shorter than `max_base_age`, so a commit on such a base would be too late anyway. A
-transaction that only reads can stay open for longer, and has to expect this error.
+Because a retention window cannot be shorter than `max_base_age`, any commit on a dropped base would already be too old. Read-only transactions can remain open longer, so callers should handle `Reclaimed` if retention is enabled.
 
-### Age of the written data
+### Age of uncommitted data
 
-A transaction can write some of its data long before it commits: under memory pressure, or
-by storing an upload. The system protects data that no commit uses yet for at least
-`ReclaimConfig::unfinished_for`, 24 hours by default, so that it can be told from data that
-nobody will ever use. A commit that uses older data is rejected as `Expired`. Unless
-`ReclaimConfig::clear` is off, that data may also be gone. A transaction that then reads back a change
-of its own fails with `Error::Partition(PartitionError::Reclaimed)` before it gets to its commit. Start it
-again, as after `Expired`.
+A transaction can flush blocks to storage well before committing—either under memory pressure or by adopting an upload. To distinguish in-flight work from orphaned blocks, the system protects uncommitted blocks for at least `ReclaimConfig::unfinished_for` (24 hours by default). A commit referencing blocks older than that window is rejected with `Expired`. Unless `ReclaimConfig::clear` is disabled, those blocks may also have been reclaimed; if the transaction tries to read back its own flushed edits after reclamation, the read fails with `Error::Partition(PartitionError::Reclaimed)` before commit. In either case, restart the transaction from the current head.
 
-- The age is that of the oldest data the transaction or its uploads wrote, not of the
-  transaction. A transaction that writes nothing until its commit never expires.
-- The check is made when the commit arrives, and again when its turn comes.
-- A commit that is already in the log is answered `Committed`, however old it is.
-- With `ReclaimConfig::enabled` off, nothing expires.
+- Expiration is measured from the oldest block written by the transaction or its uploads, not from when the transaction began. A transaction that buffers all edits in memory until commit never expires.
+- The primary checks expiration both when the commit arrives and again when its turn for evaluation comes.
+- A commit already present in the log is always answered with `Committed`, regardless of age.
+- When `ReclaimConfig::enabled` is `false`, nothing expires.
 
 ### Evaluation
 
@@ -218,8 +209,8 @@ partition's servers hold the entry, it is committed: it becomes the new head, an
 client receives its response. The primary does not start on the next commit until then,
 so the head that a merge function sees is always a committed entry.
 
-On a rejection, nothing is added to the log. No version uses the blocks the client wrote,
-and their space is given back once they are older than `ReclaimConfig::unfinished_for`.
+On a rejection, nothing is added to the log. The blocks written by the client remain
+unreferenced and are reclaimed once they are older than `ReclaimConfig::unfinished_for`.
 
 ## 6. Outcomes
 
@@ -238,7 +229,7 @@ Rejection reasons:
 | `Stale` | The partition type accepts only commits built on the head, and another client committed first. | Start again from the new head (section 7). |
 | `Conflict(detail)` | The type's merge function refused the commit. For `named`, the detail is described below. | Start again from the new head (section 7). If the function refuses for a reason that another attempt cannot fix, stop instead. |
 | `BaseTooOld` | The base has been out of date for longer than `max_base_age`. | Start again from the new head (section 7). |
-| `Expired` | The transaction, or an upload it stored, wrote some of its data longer ago than uncommitted data is protected (24 hours by default). | Start again from the new head (section 7). If the old data was an upload's, `adopt` then fails with `Error::UploadExpired`: upload the bytes again. |
+| `Expired` | The transaction or an adopted upload wrote blocks older than the uncommitted-data protection window (24 hours by default). | Start again from the new head (section 7). If the expired blocks came from an upload, `adopt` will fail with `Error::UploadExpired`—upload the bytes again. |
 | `UnknownBase` | The base is not in this partition's log. A base read from the head never causes this. | Treat it as a bug. Do not retry. |
 | `WrongGroup` | The commit's data was written into the files of another group of partitions. A transaction of this API always writes for its own partition's group, so this reason should not occur through this API. | Treat it as a bug. Do not retry. |
 | `Superseded` | The commit was not added, and a later commit under the same client ID has already been answered. This API retires a client ID as soon as one of its commits ends in doubt, so this reason should not occur through this API. | Treat the commit as not added, and do not resume it again. |
@@ -415,9 +406,9 @@ The rules:
    `max_base_age` periods after it last heard from the client ID, so a later `resume`
    could still add the commit. Discard every copy of the `PendingCommit` before making
    the changes again.
-4. **Resume within a day.** A commit that is not in the log and is resumed after its data
-   has expired (24 hours by default) is `Rejected` as `Expired`. It was not added, and the
-   changes may be made again.
+4. **Resume within 24 hours.** If a commit is not in the log and is resumed after its
+   uncommitted blocks have expired (24 hours by default), `resume` returns `Rejected` with
+   `Expired`. The commit was not added, and it is safe to re-apply the changes.
 5. **A `PendingCommit` exists in memory only.** If the process ends before the outcome
    is known, the outcome can be learned only by reading the data. Where that matters,
    design the change so that its presence can be checked, or so that it is safe to apply

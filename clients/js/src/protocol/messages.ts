@@ -342,100 +342,101 @@ export interface ProfileInfo {
   enabled: boolean;
 }
 
-/** Which versions a database keeps beyond the time for which it keeps every one. */
+/** Periodic snapshot schedule for versions older than the full retention window. */
 export interface Snapshots {
   /**
-   * The time between two snapshots in ms, an hour or more. Each is the version that was the newest
-   * at a multiple of this time since 1970 in UTC, so at each midnight for a day.
+   * Interval between snapshots in milliseconds (at least one hour). Each snapshot is the latest
+   * version at an aligned multiple of this interval since 1970-01-01 UTC (e.g., UTC midnight for
+   * one day).
    */
   every: number;
-  /** How long a snapshot is kept in ms, or `'forever'`. */
+  /** Duration to retain each snapshot in milliseconds, or `'forever'`. */
   keep: number | 'forever';
-  /** How many snapshots stay however old they are. */
+  /** Minimum number of snapshots retained regardless of age. */
   atLeast: number;
 }
 
-/** Which old versions a database keeps. */
+/** Version retention policy for a database. */
 export interface Retention {
-  /** How long every version is kept, in ms, or `'forever'`. */
+  /** Duration to retain all historical versions in milliseconds, or `'forever'`. */
   versions: number | 'forever';
-  /** How many versions stay however old they are. */
+  /** Minimum number of versions retained regardless of age. */
   atLeast: number;
-  /** Which versions older than that are kept, or `null` for none. */
+  /** Periodic snapshot schedule beyond `versions`, or `null` if disabled. */
   snapshots: Snapshots | null;
 }
 
-/** The versions kept as snapshots. */
+/** Summary of snapshots retained before the continuous retention window. */
 export interface SnapshotsKept {
   count: number;
-  /** When the oldest was committed, or `null` if there is none. */
+  /** Commit timestamp of the oldest retained snapshot, or `null` if none exist. */
   since: Date | null;
 }
 
-/** A new retention. What is left out stays as it is. */
+/** Partial retention policy update. Omitted fields keep their current settings. */
 export interface RetentionChange extends Partial<Retention> {
-  /** The database it is for. Left out, it is for every database, and those created later. */
+  /** Target database name. Omit to update all existing databases and the default for future ones. */
   database?: string;
 }
 
-/** What a retention does to one database. */
+/** Retention policy and version counts for a single database. */
 export interface DatabaseRetention extends Retention {
   name: string;
-  /** When the oldest version that is kept was committed, or `null` if none has ever been dropped. */
+  /** Commit timestamp of the oldest retained version, or `null` if no versions have been dropped. */
   since: Date | null;
-  /** How many versions are kept, and how many are dropped. */
+  /** Number of retained non-snapshot versions, and number of versions that would be or were dropped. */
   kept: number;
   dropped: number;
-  /** The versions from before `since` that are kept as snapshots. `kept` does not count them. */
+  /** Snapshots retained from before `since` (excluded from `kept`). */
   keptSnapshots: SnapshotsKept;
 }
 
 export interface RetentionReport {
   databases: DatabaseRetention[];
-  /** The retention of databases created later, or `null` if the request named a database. */
+  /** Default retention policy for future databases, or `null` when querying a single database. */
   later: Retention | null;
 }
 
-/** What the server's stored bytes are used for. */
+/** Server storage usage breakdown. */
 export interface Space {
   groups: GroupSpace[];
   databases: DatabaseSpace[];
 }
 
-/** The space of the databases that share storage. The sizes are in bytes, of one copy of the data. */
+/** Storage usage for a group of databases sharing block files (byte counts per single replica). */
 export interface GroupSpace {
   group: number;
-  /** Used by the newest version of each database. */
+  /** Bytes referenced by the current head version of each database. */
   live: number;
-  /** Used by older versions alone. */
+  /** Bytes referenced only by historical versions. */
   old: number;
-  /** Used by no version, but perhaps by transactions and uploads that are still open. */
+  /** Unreferenced bytes that may still belong to open transactions or uploads. */
   unfinished: number;
-  /** Used by nothing. The server gives it back in time. */
+  /** Unreferenced bytes eligible for background reclamation. */
   dead: number;
-  /** Given back so far. */
+  /** Cumulative bytes reclaimed so far. */
   givenBack: number;
-  /** When this was found, or `null` if the server has not looked yet. */
+  /** Timestamp of the last scan, or `null` if the server has not scanned yet. */
   lookedAt: Date | null;
-  /** What keeps the server from giving space back now. */
+  /** Reason reclamation is currently paused, or `null` if active. */
   heldBy: string | null;
-  /** The fault that has stopped the server from giving space back. */
+  /** Internal fault message if reclamation was halted for this group, or `null`. */
   stopped: string | null;
 }
 
-/** The space of one database. */
+/** Storage usage and retention summary for a single database. */
 export interface DatabaseSpace {
   name: string;
-  /** The group it is in. */
+  /** Storage group ID. */
   group: number;
-  /** The bytes that its newest version uses. */
+  /** Bytes referenced by the current head version. */
   live: number;
   retention: Retention;
-  /** How many versions are kept. */
+  /** Number of retained non-snapshot versions. */
   versions: number;
-  /** When the oldest of them was committed, or `null` if none has ever been dropped. */
+  /** Commit timestamp of the oldest retained version, or `null` if no versions have been dropped. */
   since: Date | null;
-  /** The versions from before `since` that are kept as snapshots. `versions` does not count them. */
+  /** Snapshots retained from before `since` (excluded from `versions`). */
   keptSnapshots: SnapshotsKept;
 }
 

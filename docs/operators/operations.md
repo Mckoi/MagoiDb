@@ -173,11 +173,11 @@ left behind: nothing
 
 ### What is copied
 
-- **Blocks:** each block's sealed file if a sound one exists, otherwise everything held by any server's open file. A block that was deleted is not copied.
+- **Blocks:** each block's sealed file if a sound one exists, otherwise everything held by any server's open file. Deleted blocks are skipped.
 - **Partitions:** the most advanced log among the members, with its old entries, all of them checked. At least a majority of the members must have a sound log. The exception is a partition that never had a primary: it has no entries, and gets a new log if it needs one.
 - **The lookup journal:** rewritten to name the new servers. Each partition elects a new primary when the new system starts.
 
-`left behind` lists source files that were not copied, such as `.corrupt` files, partly written ones, and files of blocks that were deleted while their server was away.
+`left behind` lists source files that were not copied, such as `.corrupt` files, partially written files, and stale copies of blocks deleted while their server was offline.
 
 ### If a reshape stops part way
 
@@ -244,13 +244,13 @@ Reshaping a damaged single system does not repair it:
 - **Whole shapes only** as the source or target of a reshape.
 - **No recovery from `.corrupt` files**, even where parts of them are sound.
 - **No notice that a service has stopped.** Clients see timeouts.
-- **No going back to an old version.** Old versions can be read, but no command makes one the current version again. To undo everything since a point in time, restore a backup.
-- **Commit history only grows.** Each commit adds 69 bytes to its partition's `.old` file, permanently, also for versions that have been dropped. Only the data of those versions is given back (section 8).
+- **No rollback to earlier versions.** Historical versions can be read, but no command can promote one back to the current head. To revert the entire system to an earlier point in time, restore a backup.
+- **Commit history only grows.** Each commit permanently appends 69 bytes to its partition's `.old` file, even after that version is dropped. Only the block data belonging to dropped versions is reclaimed (section 8).
 - **Bulk loads with syncing off can run out of open files.** A block's file stays open until it is sealed, and each block server seals one block at a time. While writing 40 GiB to a single system with syncing off, at about 190 MiB/s (`load write-data --servers 1 --no-sync`, on an older laptop), about 1,020 files were open when writes failed at the process limit of 1,024. Raise the limit for such loads, for example with `ulimit -n 65536`. With syncing on, writes are far slower than sealing.
 
-## 8. What the space is used for
+## 8. Space usage and retention
 
-`admin space DIR` prints it for a stopped system. It starts the system, looks at every version it has not seen before, and stops the system again. On a system with a long history the first run can take long. Later runs look only at what is new.
+`admin space DIR` reports storage usage for a stopped system. It starts the system briefly, scans any commit log entries not yet processed, prints the report, and shuts down again. On a system with a long history, the first run may take a while; subsequent runs only scan new entries.
 
 ```text
 $ admin space data
@@ -265,37 +265,37 @@ group 1:
   given back so far                      0 bytes
 ```
 
-A *group* is a set of partitions that share block files. There is one group by default. Each size counts one copy of the data, so a system with three copies uses three times as much disk.
+A *group* is a set of partitions that share block files (there is one group by default). Every size counts a single replica, so a system with replication factor 3 uses three times as much disk space.
 
 | Line | Meaning |
 | --- | --- |
-| used by the newest versions | The data as it is now |
-| used by older versions alone | Data that was changed or deleted since. It stays for as long as those versions are kept (below). |
-| not used, may still be committed | Data that no version uses, in blocks written to in the last 24 hours. A transaction or an upload that is still open may have written it. |
-| not used | Data that no version uses and no transaction can use any more. This space is given back while the system runs (below). |
-| given back so far | What has been given back, of each copy. The count starts again from 0 if the files in `reclaim/` are lost. |
-| waiting: ... | Printed when a group could not be looked at, or some blocks could not be cleared, with the reason. It is tried again by itself. |
-| STOPPED by a fault: ... | Data in use was missing from the records of what is in use, or from its block file. Nothing more is given back in this group, also after a restart. This is a fault in the program. See "A group that a fault has stopped" below. |
+| used by the newest versions | Live data referenced by the current head versions. |
+| used by older versions alone | Historical data overwritten or deleted in later commits. Retained until a retention policy drops those versions (below). |
+| not used, may still be committed | Unreferenced data in blocks written within the last 24 hours, which may still belong to an open transaction or upload. |
+| not used | Unreferenced data that can no longer be committed. Reclaimed in the background while the system runs (below). |
+| given back so far | Cumulative space reclaimed per replica. Resets to 0 if the files in `reclaim/` are removed. |
+| waiting: ... | Shown when a group could not be scanned or some blocks could not be cleared, along with the reason. Retried automatically. |
+| STOPPED by a fault: ... | Live data was missing from the sweeper's tracking records or from its block file. Reclamation halts for this group (even across restarts) to prevent data loss. This indicates a bug—see "Recovering a stopped group" below. |
 
-**On a running system** the same report comes from `Engine::space()`, which returns the last one made, and `Engine::space_now()`, which makes a new one. By default the sizes in the last one made are up to an hour old (`sweep_every`), and those of the newest versions up to a day (`check_every`).
+**On a running system**, `Engine::space()` returns the most recently computed report and `Engine::space_now()` triggers a fresh scan. By default, cached group totals are refreshed hourly (`sweep_every`) and live head sizes daily (`check_every`).
 
-### Giving unused space back
+### Reclaiming unused space
 
-While the system runs, the space of the line "not used" is given back. `LocalConfig::reclaim.clear = false` turns that off. That is data of old versions that have been dropped, and data that no version ever used, such as what rejected and merged commits and dropped uploads wrote.
+While the system is running, space reported as `not used` is reclaimed in the background. Set `LocalConfig::reclaim.clear = false` to disable reclamation. Reclaimed space comes from dropped historical versions as well as unreferenced blocks left behind by rejected commits, merged commits, and discarded uploads.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `unfinished_for` | 24 hours | How long such data is left alone. A transaction or an upload that takes longer can no longer be committed. |
-| `rewrite_at` | 25 | A block file is written again without its unused data once this many percent of it are unused. A file in which nothing is used is deleted. A lower number gives back more and writes more. |
-| `rewrite_rate` | 16 MiB | The bytes a second that each block server reads of the files it writes again |
+| `unfinished_for` | 24 hours | Grace period protecting uncommitted blocks from reclamation. Transactions or uploads whose blocks age past this window can no longer commit. |
+| `rewrite_at` | 25 | Dead-byte percentage threshold at which a sealed block file is rewritten without its unused data. Files with no live data are deleted outright. Lower values reclaim more space at the cost of extra rewrite I/O. |
+| `rewrite_rate` | 16 MiB | Read-rate cap (bytes per second) per block server when rewriting block files. |
 
-- A file is written again only while every server that should hold it is running. A server that is away therefore holds this up, and nothing else.
-- For a short time a file and its replacement are both on the disk.
-- `admin space` and `Engine::space_now()` only report. They give nothing back themselves.
+- A block file is rewritten only when all of its replica servers are online. An offline server delays rewriting for its blocks, without blocking other work.
+- During a rewrite, both the old block file and its replacement briefly occupy disk space simultaneously.
+- `admin space` and `Engine::space_now()` are read-only diagnostics; neither reclaims space.
 
-### How long old versions are kept
+### Version retention
 
-Every commit makes a new version, and by default every version is kept for ever. `admin retention DIR` shows what each partition keeps. With `--versions` it says what a shorter or longer time would do, and with `--yes` as well it makes the change. The numbers in this example are made up:
+Every commit creates a new version, and by default all versions are kept indefinitely. `admin retention DIR` displays each partition's active retention policy. Passing `--versions`, `--at-least`, or `--snapshots` previews what the change would keep and drop; adding `--yes` applies the change. (The numbers below are illustrative.)
 
 ```text
 $ admin retention data --versions 90d --at-least 100
@@ -308,22 +308,22 @@ Nothing was changed. Give --yes to make the change.
 
 | Option | Meaning |
 | --- | --- |
-| `--partition NAME` | Only this partition. Without it, every partition, and those made later. |
-| `--versions WINDOW` | How long versions are kept: `90d`, `36h`, or `forever` |
-| `--at-least N` | How many versions stay however old they are, 100 by default. A partition that changes rarely keeps something to go back to. |
-| `--snapshots RULE` | Which versions older than `--versions` are kept (below), or `none` |
-| `--yes` | Makes the change |
+| `--partition NAME` | Restricts the change to a single partition. Without it, applies to all existing partitions and sets the default for future partitions. |
+| `--versions WINDOW` | Duration to retain all historical versions: e.g. `90d`, `36h`, or `forever`. |
+| `--at-least N` | Minimum number of versions retained regardless of age (default: `100`), so low-traffic partitions keep a baseline history. |
+| `--snapshots RULE` | Periodic snapshot schedule beyond `--versions` (below), or `none` to disable snapshots. |
+| `--yes` | Applies the change. |
 
-- **What is dropped cannot be read any more, and does not come back.** Setting a longer time later keeps only what is still there. A backup made before has the older versions.
-- **The version that was current when the time began is kept too.** So the state of the data at any moment within the time can be read.
-- Versions that a new setting leaves out go within minutes once the system runs. Their space comes back after that, at `rewrite_rate`. The system can be stopped meanwhile, and goes on at its next start. From then on versions that grow too old are dropped once a day (`expire_every`).
-- **The time cannot be shorter than a transaction may take:** `unfinished_for`, 24 hours by default. A view or a transaction that stays open for longer than versions are kept fails with `Reclaimed` when it reads.
-- The setting is kept with the data. A restart with another `LocalConfig::reclaim.retention` does not change it. That one counts only for partitions made before any setting was given for later ones. A reshape takes the settings along.
-- What is not given stays as it is. `--at-least` alone, for example, leaves the time unchanged.
+- **Dropped versions are permanent.** Extending the retention window later only affects versions that still exist; older versions can only be recovered from a prior backup.
+- **Boundary preservation:** The version that was current when the retention window began is also retained, ensuring point-in-time reads work for any timestamp within the window.
+- **Timing:** Versions excluded by a new policy are dropped within minutes once the system is running, and their disk space is reclaimed afterward at `rewrite_rate`. If the system stops mid-reclamation, it resumes on restart. Ongoing expiration then runs daily (`expire_every`).
+- **Minimum window:** The retention window cannot be shorter than `unfinished_for` (24 hours by default). A view or transaction held open after its base version is dropped fails with `Reclaimed` on subsequent reads.
+- **Persistence:** Retention policies are stored with the cluster metadata and survive restarts, overriding `LocalConfig::reclaim.retention` (which only applies to partitions created before a global default is set). `admin reshape` preserves retention policies.
+- **Partial updates:** Omitted options keep their current values (for example, passing only `--at-least` leaves the retention window unchanged).
 
-### Snapshots: chosen versions kept for longer
+### Periodic snapshots
 
-`--snapshots 1d:180d:10` keeps one version a day for 180 days, 10 at least. It adds to `--versions`: every version of the last 90 days, say, and one a day from before that. This example is made up too:
+`--snapshots 1d:180d:10` keeps one snapshot per day for 180 days, retaining at least 10 snapshots regardless of age. Snapshots extend `--versions`—for example, keeping full commit history for 90 days plus daily snapshots before that. (Illustrative output.)
 
 ```text
 $ admin retention data --partition shop --versions 90d --snapshots 1d:180d:10
@@ -334,34 +334,36 @@ partition shop: versions for 90 days, 100 at least; a snapshot every 24 hours fo
 Nothing was changed. Give --yes to make the change.
 ```
 
-- **A snapshot is the version that was current at a round moment in UTC.** With `1d` those are the midnights, with `6h` 0:00, 6:00, 12:00 and 18:00. If nothing changed between two moments, they share one snapshot.
-- A snapshot is read like any other version, by its index or by a time. A time between two snapshots fails with `Reclaimed`, unless nothing changed between the snapshot before it and that time.
-- Both times count back from now. With `--versions 90d`, `1d:180d` covers the 90 days before the last 90.
-- The number at the end, 10 if it is left out, is how many snapshots stay however old they are.
-- **Snapshots come from versions that are about to be dropped.** A rule set today brings nothing back that is gone already. A rule with moments further apart does not remove snapshots that are there. They go as they grow too old.
-- `--snapshots none` drops all snapshots. While `--versions` is `forever`, every version is kept, and no snapshot is added or dropped. A rule given then is saved for when a time is set. The report shows it in brackets.
-- Moments must be an hour apart or more (`LookupConfig::closest_snapshots`). A partition keeps at most 10,000 snapshots. Beyond that the oldest go.
-- A snapshot uses the space of what has changed since it was made. `admin space` counts that under older versions.
+- **Aligned UTC boundaries:** Each snapshot is the version that was current at an aligned UTC interval—for `1d`, UTC midnight; for `6h`, 00:00, 06:00, 12:00, and 18:00 UTC. If no commits occurred between two boundaries, they share a single snapshot.
+- **Reading snapshots:** Snapshots are opened like any other version, by log index (`view_at`) or timestamp (`version_at`). Querying a timestamp between two snapshots fails with `Reclaimed` unless no commits occurred between the earlier snapshot and that timestamp.
+- **Window overlap:** Both durations count backward from the current time. With `--versions 90d`, `1d:180d` retains daily snapshots covering the 90 days preceding the full-history window.
+- **Minimum count:** The third number (default `10` if omitted) sets the minimum number of snapshots retained regardless of age.
+- **Promotion from aging versions:** Snapshots are promoted from versions as they age out of the `--versions` window. Setting a snapshot rule does not restore already-dropped versions, and widening the snapshot interval does not immediately prune existing snapshots—they expire naturally with age.
+- **Disabling and saving rules:** `--snapshots none` disables snapshots and drops all existing ones. While `--versions` is `forever`, all versions are retained and no snapshots are created or dropped; any snapshot rule set during that time is saved (shown in parentheses in the report) and takes effect once a finite window is configured.
+- **Limits:** Snapshot intervals must be at least one hour (`LookupConfig::closest_snapshots`). Each partition keeps at most 10,000 snapshots; older snapshots are dropped once that limit is exceeded.
+- **Disk usage:** Each snapshot retains only the blocks overwritten or deleted since it was taken, reported under `used by older versions alone` in `admin space`.
 
-On a running system use `Engine::try_retention` and `Engine::change_retention`, or `magoidb-server admin ... retention` ([`sql-server.md`](sql-server.md), section 2).
+On a running system, manage retention with `Engine::try_retention` and `Engine::change_retention`, or via `magoidb-server admin ... retention` ([`sql-server.md`](sql-server.md), section 2).
 
-### A group that a fault has stopped
+### Recovering a stopped group
 
-1. Keep your last backup, and report the fault with the text after "STOPPED".
-2. Make sure that the data can be read. Space may have been given back before the fault was found.
-3. Start the group again, with the system stopped and the group's number from the report:
+If `admin space` reports a group as `STOPPED by a fault`:
+
+1. Preserve your latest backup and file a bug report including the text after `STOPPED`.
+2. Verify that your live data is readable, since some space may have been reclaimed before the fault was detected.
+3. With the system stopped, restart the group using its number from the report:
 
    ```text
    $ admin space data --restart 1
    ```
 
-   It drops what was recorded of the group and reads every version of its partitions again, which can take long. It then checks the newest versions and prints the report. Nothing is given back until the check has passed. In a running program, `Engine::restart_group(1)` does the same.
-4. Look at the report. If it says "STOPPED" again, the fault is still there, so leave the group as it is.
+   This discards the sweeper's tracking state for that group, re-scans all retained versions of its partitions (which may take a while), verifies the current head versions, and prints a fresh report. No space is reclaimed until verification passes. On a running system, `Engine::restart_group(1)` performs the same operation.
+4. Check the resulting report. If `STOPPED` appears again, the underlying fault persists—leave the group stopped.
 
-A block file that lacks data in use is found only when that file is about to be written again. The group can therefore stop once more after a good report.
+A block file missing live data is only detected when that file is selected for rewriting, so a group can still transition to `STOPPED` later after a clean report.
 
-A group that is stopped harms nothing but the use of the disk. A reshape makes a new directory without the sweeper's records, so no group is stopped there.
+A stopped group does not affect normal reads or writes; it only suspends space reclamation for that group. Reshaping into a new directory starts with fresh sweeper state, so no groups carry over as stopped.
 
 ### The sweeper
 
-The background thread that does all this is the *sweeper*. `LocalConfig::reclaim` holds its settings, and `enabled: false` turns it off. It looks for new versions once a minute. Its files are in `reclaim/`. They are 20 bytes for each block that a version added, and a commit of one row adds some 5 to 10 blocks. While data is being written, it adds one entry an hour to the log of each partition. Files of days that are more than a week past are joined into one for each day.
+Space tracking, version expiration, and block reclamation are handled by a background thread called the *sweeper*. Configure it via `LocalConfig::reclaim` (set `enabled: false` to disable it completely). By default, the sweeper scans for new commits once a minute and stores its metadata under `reclaim/` (20 bytes per newly added block; a single-row commit typically adds 5–10 blocks). While writes are active, it appends a checkpoint entry to each partition's log roughly once an hour. Daily metadata files older than one week are merged into one file per day.

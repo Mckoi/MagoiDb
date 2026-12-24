@@ -387,7 +387,7 @@ Pool methods mirror `Connection`: `pool.run()`, `pool.transaction()`, `pool.batc
 For `BLOB` values too large to hold in memory at once, stream them in with `upload()` and stream them back with `{ references: true }`.
 
 - **Uploading**: `conn.upload(database, source, { signal?, attempts? })` accepts a `Uint8Array`, `Blob`, Node `Readable`, or any iterable/async iterable of `Uint8Array`. Pass the returned `Upload` as a parameter in `VALUES` or `SET` on the same connection and database. Always call `upload.discard()` (or use `await using`) when finished.
-  - Store an upload within 24 hours of starting it. After that, the statement that uses it fails with `UploadExpired`, which is not retried: call `upload()` again.
+  - Store an upload within 24 hours of starting it. After that window, any statement referencing the upload fails with `UploadExpired` (which is not retried); start a new upload with `upload()`.
   - With a pool, use `pool.upload()` and pin the transaction to that upload's connection: `pool.transaction(db, fn, { on: upload })`. Pinned transactions are never retried on a different connection and fail immediately with `ConnectionError` if that connection is closed or not managed by the pool.
 - **Downloading**: pass `{ references: true }` to `tx.execute()` or `tx.query()` to receive `Reference` handles instead of `Buffer`s for large `BLOB` columns. Read slices with `ref.read(offset, length)` or stream with `ref.stream({ start?, end? })` while the transaction is open, then call `result.discard()` (or use `await using`).
 
@@ -475,7 +475,7 @@ await conn.close();
 
 ## Admin API
 
-Profiles with administrator privileges can manage databases, profiles and old versions via `conn.admin` (non-admin profiles receive a `NotAllowed` error):
+Profiles with administrator privileges can manage databases, profiles, and version retention via `conn.admin` (non-admin profiles receive a `NotAllowed` error):
 
 ```js
 import { connect } from 'magoidb';
@@ -510,23 +510,23 @@ await conn.close();
 
 The server always keeps one enabled administrator. Dropping, disabling, or demoting the last one fails with a `LastAdministrator` error and changes nothing.
 
-### Old versions
+### Retention and Space Reclamation
 
-A database keeps its old versions until an administrator sets a time for them. While a version is kept, the storage it uses is not given back.
+By default, every database keeps its full commit history indefinitely. Space used by historical versions is only reclaimed once a retention policy drops them.
 
-- `setRetention({ database, versions, atLeast, snapshots })` sets how long versions are kept: `versions` in milliseconds, or `'forever'`. At least `atLeast` versions stay, however old they are. What you leave out stays as it is. Without `database` the change is for every database, and for those created later.
-- `snapshots: { every, keep, atLeast }` keeps some versions for longer than `versions`. Each is the version that was the newest at a round moment in UTC, so with one day for `every`, at each midnight. A snapshot is kept for `keep` milliseconds, or `'forever'`, and at least `atLeast` of them stay. `snapshots: null` drops them all. Moments less than an hour apart fail with `SnapshotsTooClose`.
-- `retention(change)` takes the same argument and changes nothing. Its report says how many versions the change would keep and drop in each database. Called without an argument, it gives the current settings.
-- `since` in the reports is when the oldest version that is kept was committed. It is `null` for a database of which no version has ever been dropped.
-- `keptSnapshots` in the reports has the `count` of snapshots, and in `since` when the oldest was committed.
-- Versions that are dropped are gone for good. A longer time set later does not bring them back.
-- The shortest time is 24 hours by default. A shorter one fails with `WindowTooShort`.
+- `setRetention({ database, versions, atLeast, snapshots })` sets the retention policy: `versions` is a duration in milliseconds or `'forever'`, and `atLeast` is the minimum number of versions kept regardless of age. Omitted fields keep their current settings. Omitting `database` applies the change to all existing databases and sets the default for future databases.
+- `snapshots: { every, keep, atLeast }` retains periodic snapshots beyond the `versions` window. Each snapshot is the latest version at an aligned UTC interval (for example, `every: 24 * 3600 * 1000` selects the version at each UTC midnight). Snapshots are kept for `keep` milliseconds (or `'forever'`), keeping at least `atLeast` snapshots regardless of age. Pass `snapshots: null` to disable and drop all snapshots. Intervals shorter than one hour fail with `SnapshotsTooClose`.
+- `retention(change)` previews the effect of a change without modifying anything, reporting how many versions would be kept and dropped in each database. Called with no arguments, it returns the current policies.
+- `since` is the commit timestamp of the oldest retained version, or `null` if no versions have ever been dropped for that database.
+- `keptSnapshots` reports the `count` of retained snapshots before `since`, along with the commit timestamp (`since`) of the oldest snapshot.
+- Dropped versions are deleted permanently; extending the retention window later does not restore them.
+- The minimum retention window is 24 hours by default. Shorter windows fail with `WindowTooShort`.
 
-A transaction that is still open when its version is dropped fails with `Reclaimed`. The error has `retry` set, so `conn.transaction()` runs it again on a newer version.
+If an open transaction's base version is dropped while it is running, subsequent operations fail with `Reclaimed`. This error sets `retry: true`, so `conn.transaction()` automatically retries it on a newer version.
 
-Both reports also list `_server`, the database in which the server keeps its profiles.
+Both `retention()` and `space()` include `_server`, the internal database that stores user profiles.
 
-`space()` reports, in bytes, what storage is used for: `live` by the newest versions, `old` by older versions alone, `dead` by nothing, and `givenBack` so far. The server works these sizes out from time to time, by default once an hour, and `live` once a day. If `stopped` is set for a group, a fault has stopped the server from giving space back, and the server's operator needs to look at it.
+`space()` reports storage usage in bytes (for a single replica): `live` (current versions), `old` (historical versions only), `dead` (unreferenced space awaiting reclamation), and `givenBack` (space reclaimed so far). The server recalculates these figures periodically (hourly by default, and daily for `live`). If `stopped` is non-null on a group, an internal error has halted reclamation for that group and requires operator intervention.
 
 ## Limits
 

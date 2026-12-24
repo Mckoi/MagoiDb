@@ -54,15 +54,15 @@ Admin commands:
                             Flags: --admin, --disabled, --keep-password
   drop-profile NAME         Delete a profile
   create-database NAME      Create a database
-  space                     Show what the stored bytes are used for
-  retention [FLAGS]         Show how long old versions are kept. With a new
-                            window or number, show what the change would drop.
-                            Flags: --database NAME (default: all, and those
-                            created later), --versions 90d|36h|forever,
-                            --at-least N, --snapshots 1d:180d:10|none (which
-                            versions older than that are kept: one a day, for
-                            180 days, 10 at least), --yes (make the change;
-                            the versions it drops are gone for good)
+  space                     Show storage usage breakdown
+  retention [FLAGS]         Show or update version retention. Without --yes,
+                            previews how many versions would be dropped.
+                            Flags: --database NAME (default: all existing and
+                            future databases), --versions 90d|36h|forever,
+                            --at-least N, --snapshots 1d:180d:10|none
+                            (periodic snapshots beyond --versions, e.g. daily
+                            for 180 days, minimum 10), --yes (apply the change;
+                            dropped versions are permanent)
   stop                      Gracefully shut down the server (waits up to 10s
                             for open transactions)";
 

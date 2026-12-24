@@ -50,8 +50,8 @@ Each command is run as an administrator: `magoidb-server admin ADDRESS --as NAME
 | `put-profile NAME` | Creates a profile, or changes an existing one |
 | `drop-profile NAME` | Deletes a profile |
 | `create-database NAME` | Creates a database |
-| `space` | Shows what the stored bytes are used for ([`operations.md`](operations.md), section 8). The report is the last one the server made. By default its sizes are worked out once an hour, and those of the newest versions once a day. Both are worked out sooner after old versions have been dropped. |
-| `retention` | Shows or changes how long old versions of the databases are kept (below) |
+| `space` | Shows the storage usage breakdown ([`operations.md`](operations.md), section 8) using the server's most recent report. By default, group totals refresh hourly and live head sizes daily (and sooner after versions are dropped). |
+| `retention` | Shows or updates version retention policies for databases (below) |
 | `stop` | Shuts the server down (section 4) |
 
 `put-profile` takes three flags:
@@ -74,9 +74,9 @@ root, an administrator
 - **Permissions:** every enabled profile can use every database.
 - **Names and passwords** are 1 to 255 bytes long.
 
-### How long old versions are kept
+### Version retention
 
-`retention` shows it for every database. `--versions 90d` (or `36h`, or `forever`), `--at-least N` and `--snapshots 1d:180d:10` (or `none`) ask for another setting, and `--database NAME` for one database alone. Without `--yes` the command only says how many versions the change would drop:
+`retention` prints the active retention policy for every database. Use `--versions 90d` (or `36h`, or `forever`), `--at-least N`, and `--snapshots 1d:180d:10` (or `none`) to specify a new policy, and `--database NAME` to target a single database. Without `--yes`, the command only previews how many versions the change would drop:
 
 ```text
 $ echo secret | magoidb-server admin 127.0.0.1:5480 --as root retention --database shop --versions 90d
@@ -85,9 +85,9 @@ partition shop: versions for 90 days, 100 at least
 Nothing was changed. Give --yes to make the change.
 ```
 
-- Without `--database` the change is for every database, for those created later, and for `_server`, in which the server keeps its profiles.
-- Versions that are dropped are gone for good. Section 8 of [`operations.md`](operations.md) has the details, and says what `--snapshots` keeps.
-- A transaction that has been open for longer than versions are kept fails with `Reclaimed`. The client can run it again.
+- Omitting `--database` applies the policy to all existing databases, sets the default for newly created databases, and includes `_server` (the internal database storing profiles).
+- Dropped versions are deleted permanently. See [`operations.md`](operations.md), section 8, for full details including `--snapshots`.
+- A transaction held open longer than its base version is retained fails with `Reclaimed` and can be retried by the client.
 
 ### Lost administrator access
 
@@ -177,7 +177,7 @@ These are fields of `magoidb_server::Limits`. They have no command-line options:
 | Upload bytes sent ahead of what the server has taken | 1 MiB |
 | Length of an upload | No limit |
 
-One more limit is the system's own, `LocalConfig::reclaim.unfinished_for`: data that is not committed is protected for 24 hours. A transaction, or an upload, that takes longer from its first write to its commit fails with `Expired` or `UploadExpired`.
+One engine-level limit also applies (`LocalConfig::reclaim.unfinished_for`): uncommitted blocks are protected for 24 hours by default. Any transaction or upload that exceeds 24 hours between its first write and commit fails with `Expired` or `UploadExpired`.
 
 **Memory:** with 64 transactions each using all it may, the memory that is counted can reach about 21 GiB.
 
@@ -191,4 +191,4 @@ One more limit is the system's own, `LocalConfig::reclaim.unfinished_for`: data 
   | 16 GiB | 4.9 s | 914 MiB |
 
 - **Practical maximum:** a merge may take at most 30 s. Past roughly 60 GiB (calculated, not tested), a commit made alongside others may never succeed.
-- **An upload that no row uses is usually removed from the disk** some time after 24 hours. A value that a row once had stays for as long as the versions that have it are kept.
+- **Unused uploads are eventually reclaimed** after aging past 24 hours. Values stored in a row stay on disk until overwritten or deleted and all historical versions referencing them have been dropped.

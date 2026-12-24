@@ -49,7 +49,7 @@ export class Admin {
     return answer.kind === 'Profiles' ? answer.profiles : [];
   }
 
-  /** What the server's stored bytes are used for, as it last found them. */
+  /** Returns the server's most recently computed storage usage report. */
   async space(): Promise<Space> {
     const answer = await this.#conn._ask(null, messages.getSpace(), 'Space');
     if (answer.kind !== 'Space') {
@@ -59,17 +59,17 @@ export class Admin {
   }
 
   /**
-   * Which old versions each database keeps. Given a new retention, what it would do: nothing is
-   * changed.
+   * Returns each database's active retention policy. If `change` is provided, previews how many
+   * versions would be kept and dropped without applying any changes.
    */
   async retention(change: RetentionChange = {}): Promise<RetentionReport> {
     return this.#retention(change, false);
   }
 
   /**
-   * Changes which old versions are kept. Those that the new retention leaves out are dropped for
-   * good. Refused, `WindowTooShort`, for a time shorter than a transaction may take, and
-   * `SnapshotsTooClose` for snapshots less than an hour apart.
+   * Updates version retention policies. Versions excluded by the new policy are dropped
+   * permanently. Fails with `WindowTooShort` if the window is shorter than the uncommitted-data
+   * protection window, or `SnapshotsTooClose` if snapshots are less than one hour apart.
    */
   async setRetention(change: RetentionChange): Promise<RetentionReport> {
     return this.#retention(change, true);

@@ -35,28 +35,28 @@ usage:
   admin shape DIR
       Print the cluster shape recorded in DIR and check journal compatibility.
   admin space DIR [--restart GROUP]
-      Start the system in DIR, print what its stored bytes are used for, and
-      stop it. The first run on a large system may take long.
-      --restart: first start group GROUP again, which the report shows as
-      STOPPED by a fault. All its versions are read again.
+      Start the system in DIR, print a storage usage breakdown, and stop it.
+      The first run on a large system may take a while.
+      --restart: restart group GROUP after it was STOPPED by a fault (re-scans
+      all retained versions).
   admin retention DIR [--partition NAME] [--versions WINDOW] [--at-least N]
                   [--snapshots RULE] [--yes]
-      Start the system in DIR, print how long each partition keeps its old
-      versions, and stop it. With a new WINDOW, N or RULE, print what the
-      change would drop. Nothing is changed without --yes.
+      Start the system in DIR, print each partition's retention policy, and
+      stop it. With a new WINDOW, N, or RULE, preview how many versions would
+      be dropped. Nothing is changed without --yes.
   admin reshape SOURCE TARGET --servers N
   admin reshape SOURCE TARGET --block-servers B --partition-servers P
       Copy a stopped data directory SOURCE into a new directory TARGET with
       the requested shape (SOURCE is left unmodified).
 
 Retention options:
-  --partition NAME    Only this partition. Without it, every partition, and
-                      those created later
-  --versions WINDOW   Keep old versions this long: 90d, 36h, or forever
-  --at-least N        Never keep fewer versions than this
-  --snapshots RULE    Which versions older than WINDOW are kept: 1d:180d:10
-                      for one a day, for 180 days, 10 at least; or none
-  --yes               Make the change. Versions it drops are gone for good
+  --partition NAME    Target a single partition (default: all existing and
+                      future partitions)
+  --versions WINDOW   Retention window for old versions: 90d, 36h, or forever
+  --at-least N        Minimum number of versions to keep regardless of age
+  --snapshots RULE    Periodic snapshots beyond WINDOW: e.g. 1d:180d:10 (one
+                      per day for 180 days, minimum 10), or none
+  --yes               Apply the change (dropped versions are permanent)
 
 Reshape options:
   --servers N              Set both block and partition server counts to N

@@ -239,9 +239,9 @@ A `Table` handle reflects the table's schema from the partition version where it
   assert_eq!(first, [7; 4]);
   ```
 
-  Uploaded values cannot be stored in an indexed column because index operations read indexed values in full. An upload that is never stored in any row is invisible to all transactions, and its space is given back some time after 24 hours.
+  Uploaded values cannot be stored in an indexed column because index operations read indexed values in full. An upload that is never stored in any row is invisible to all transactions, and its blocks are reclaimed once they age past 24 hours.
 
-  An upload can be stored for at least 24 hours after it begins (`ReclaimConfig::unfinished_for`). After that, a write that stores it is refused with `engine::Error::UploadExpired` before it changes anything, so the transaction remains usable. Upload the bytes again. If the upload reaches that age between the write and the commit, the commit is rejected as `Expired`.
+  An upload remains usable for at least 24 hours after it starts (`ReclaimConfig::unfinished_for`). After that window, any write referencing it fails with `engine::Error::UploadExpired` without modifying the transaction, so the transaction remains usable; upload the bytes again. If the upload expires between the write and `commit`, the commit is rejected with `Expired`.
 - **Projected reads (`get_of` and `rows_of`):** Read only the columns specified in a `Chosen` handle, in the specified order. The row's main entry is still read in full, but unchosen columns are skipped without constructing `Value` instances, and out-of-line records for unchosen large values are not read:
 
   ```rust
@@ -603,7 +603,7 @@ The `tables` model does not support:
 
 - **Joins, aggregates, or arbitrary sorting** directly in its own API. Use `magoidb::sql` ([`sql.md`](sql.md)) for DDL, single-table writes, expressions, multi-table joins (with indexed lookups or materialized inputs), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, cost-based index selection, multi-index reads, and column projection.
 - **Renaming** tables, columns, or indexes; **changing** a column's type or collation; or **dropping** a column together with its indexes in a single call.
-- **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted, and no version that had them is kept.
+- **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted and all historical versions referencing them have been dropped.
 - **Foreign keys, `CHECK` constraints, or default values** (a column's fill value is not a default).
 - **Descending indexes** or **partial-value (prefix-only) indexes**.
 - **Read-set conflict detection (serializable isolation):** Two concurrent transactions can each read what the other modifies and both commit (write skew), and rows inserted after a transaction starts are not visible to it (phantoms). To guard a row against concurrent modification, the transaction must write to it.

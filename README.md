@@ -15,8 +15,8 @@ The core crate (`magoidb`) and SQL parser (`sqlparse`) have **zero external depe
 ## Features
 
 ### Immutable Storage & Copy-on-Write Record B\*-Tree (`magoidb::engine`, `magoidb::btree`, `magoidb::block_store`)
-- **No in-place mutation**: Every write produces new immutable blocks and a new copy-on-write B\*-tree root. Earlier versions stay readable (`view_at`), without locks and without blocking writers, for as long as they are kept. By default that is for ever.
-- **Space reclamation and retention**: A background thread gives back the space of data that no version uses. A partition can also be told to keep its versions for a set time only, and to keep one a day, say, for longer (`admin retention`).
+- **No in-place mutation**: Every write produces new immutable blocks and a new copy-on-write B\*-tree root. Historical versions stay readable (`view_at`) without locks and without blocking writers for as long as they are retained (indefinitely by default).
+- **Space reclamation and retention**: A background sweeper reclaims space from unused blocks (aborted commits, orphaned uploads, and dropped versions). Each partition can also be configured with a retention window and optional periodic snapshots (for example, one per day) via `admin retention`.
 - **File-like sparse byte records**: 128-bit `RecordKey`s address variable-length byte sequences supporting random reads, inserts, overwrites, deletes, explicit appends, sparse holes, persistent cursors, and O(1) subtree grafting for merges and streaming uploads.
 - **Bounded memory**: Lazy in-memory edits with partial flushes under memory pressure and cooperative cancellation (`StopFlag`).
 
@@ -302,8 +302,8 @@ npm run test:unit # protocol vector and unit tests only
 Beyond being an experimental system with no on-disk or wire backward compatibility yet:
 
 - **Single-process execution**: Although the services are designed for a distributed deployment, all services currently run on threads inside one process sharing one local disk.
-- **History is kept by default**: Every version is kept until a retention is set, so disk usage grows with each commit. The commit log is never shortened: each commit leaves 69 bytes in its partition's `.old` file for good.
-- **No rollback**: Old versions can be read, but none can be made the current one again.
+- **History is kept by default**: Every version is retained indefinitely until a retention policy is configured, so disk usage grows with each commit. The commit log itself is never truncated: each commit permanently appends 69 bytes to its partition's `.old` file.
+- **No rollback**: Historical versions are read-only; none can be promoted back to the current head.
 - **SQL features not implemented**: Views, triggers, foreign keys, `CHECK` constraints, `CREATE TABLE ... DEFAULT`, auto-increment / generated keys, `ON CONFLICT` / `RETURNING`, `WITH` (CTEs), `INTERSECT` / `EXCEPT`, `FULL JOIN`, window functions, `CASE`, `||` / `%` operators (use `concat()` / `mod()`), and external (larger-than-memory) sorts or aggregations. See [docs/client/sql.md](docs/client/sql.md) (section 9) and [docs/remaining_work.md](docs/remaining_work.md) for the full list.
 
 ---
